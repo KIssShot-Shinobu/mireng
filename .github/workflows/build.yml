@@ -18,9 +18,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      # Runner ubuntu-latest sudah membawa Android SDK
+      # (ANDROID_HOME/ANDROID_SDK_ROOT + cmdline-tools), jadi cukup pakai
+      # sdkmanager bawaannya. Jangan pakai android-actions/setup-android:
+      # v3 gagal di runner saat ini ("Failed to find package 'tools'").
       - name: Install SDK packages
-        run: sdkmanager "build-tools;34.0.0" "platforms;android-34"
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "build-tools;34.0.0" "platforms;android-34"
       - name: Build
         run: bash build.sh
       - uses: actions/upload-artifact@v4
