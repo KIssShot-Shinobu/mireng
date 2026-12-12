@@ -1,0 +1,130 @@
+package id.mireng.app;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.InputType;
+import android.widget.*;
+
+public class MainActivity extends Activity {
+    private TextView last;
+    private SharedPreferences p;
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        p = getSharedPreferences("cfg", MODE_PRIVATE);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView info = new TextView(this);
+        info.setText("Mireng\nMeneruskan notifikasi pembayaran merchant "
+            + "(bawaan: GoPay Merchant, \"Pembayaran QRIS\") ke webhook milikmu.\n");
+        root.addView(info);
+
+        EditText url = field(root, "URL webhook (wajib https://)",
+            "https://domainmu.example/webhook", p.getString("url", ""));
+        url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+            | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText secret = field(root, "Secret webhook (sama dengan di server)",
+            "Secret webhook", p.getString("secret", ""));
+        secret.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
+            | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        EditText pkg = field(root, "Package aplikasi merchant", "Package aplikasi merchant",
+            p.getString("package", PaymentListener.DEFAULT_PACKAGE));
+        EditText keyword = field(root, "Kata kunci notifikasi (kosongkan = semua)",
+            "Kata kunci notifikasi",
+            p.getString("keyword", PaymentListener.DEFAULT_KEYWORD));
+
+        Runnable saveConfig = () -> p.edit()
+                .putString("url", url.getText().toString().trim())
+                .putString("secret", secret.getText().toString().trim())
+                .putString("package", pkg.getText().toString().trim())
+                .putString("keyword", keyword.getText().toString().trim()).apply();
+        Button save = new Button(this); save.setText("Simpan");
+        save.setOnClickListener(v -> {
+            saveConfig.run();
+            Toast.makeText(this, "Tersimpan", Toast.LENGTH_SHORT).show();
+        });
+        root.addView(save);
+
+        Button access = new Button(this); access.setText("1. Beri Akses Notifikasi");
+        access.setOnClickListener(v -> {
+            // ACTION_NOTIFICATION_LISTENER_SETTINGS baru ada di API 22.
+            if (Build.VERSION.SDK_INT >= 22) {
+                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+            } else {
+                Toast.makeText(this, "Di Android ini: Pengaturan > Keamanan > "
+                    + "Akses notifikasi, lalu aktifkan Mireng", Toast.LENGTH_LONG).show();
+                startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
+            }
+        });
+        root.addView(access);
+
+        Button battery = new Button(this); battery.setText("2. Izinkan Jalan di Latar Belakang");
+        battery.setOnClickListener(v -> {
+            // isIgnoringBatteryOptimizations baru ada di API 23; di bawah itu
+            // belum ada optimasi baterai Doze, jadi tidak perlu izin apa pun.
+            if (Build.VERSION.SDK_INT < 23) {
+                Toast.makeText(this, "Tidak perlu di Android ini", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (!pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+            } else Toast.makeText(this, "Sudah diizinkan", Toast.LENGTH_SHORT).show();
+        });
+        root.addView(battery);
+
+        Button test = new Button(this); test.setText("3. Kirim Tes ke Webhook");
+        test.setOnClickListener(v -> {
+            saveConfig.run(); // tes selalu memakai isi field saat ini
+            // Nominal tes sengaja jauh di luar rentang order wajar dan
+            // berpenanda "(tes)": server wajib mengabaikannya (contoh
+            // server melakukannya), jadi menekan tes saat sistem sudah
+            // live tidak bisa melunasi order sungguhan.
+            PaymentListener.send(this,
+                "Pembayaran QRIS statis diterima", "Rp 999.999.999 di Toko Contoh. (tes)");
+            // Webhook lambat/timeout + retry bisa makan puluhan detik;
+            // refresh beberapa kali supaya baris "Terakhir:" tidak basi.
+            for (long d : new long[]{3000, 8000, 15000, 30000, 50000})
+                last.postDelayed(this::refreshLast, d);
+        });
+        root.addView(test);
+
+        last = new TextView(this);
+        root.addView(last);
+        setContentView(new ScrollView(this) {{ addView(root); }});
+    }
+
+    private EditText field(LinearLayout root, String label, String hint, String value) {
+        TextView l = new TextView(this);
+        l.setText(label);
+        root.addView(l);
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setText(value);
+        e.setSingleLine(true);
+        // Matikan autocorrect/autocapitalize: keyboard tidak boleh mengubah
+        // URL, secret, atau package diam-diam.
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        root.addView(e);
+        return e;
+    }
+
+    private void refreshLast() {
+        if (last != null) last.setText("\nTerakhir: " + p.getString("last", "-"));
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        refreshLast();
+    }
+}
