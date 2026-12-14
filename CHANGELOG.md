@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.0 — 2026-12-14
+
+- Antrean persisten: notifikasi yang cocok disimpan di HP sebelum
+  dikirim dan hanya dihapus setelah server membalas 2xx, jadi
+  pembayaran tidak hilang saat server/webhook mati sementara;
+  kirim ulang dengan backoff dan saat aplikasi dibuka/notifikasi
+  baru masuk. Payload menambah `id` UUID (kunci idempotensi, sama
+  di setiap kirim ulang) dan `ts`; contoh server mendedup `id`.
+- Ikon aplikasi vektor (termasuk adaptive icon), tanpa file biner.
+- CI diperbarui: `actions/checkout@v7`, `actions/setup-java@v6`,
+  `actions/upload-artifact@v7` (Node 24).
+
 ## 1.0.0 — 2026-12-12
 
 - Rilis open source pertama sebagai **Mireng**.

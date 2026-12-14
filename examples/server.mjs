@@ -2,24 +2,43 @@
 //
 //   WEBHOOK_SECRET=secret-acak-panjang node examples/server.mjs
 //
-// Mireng mengirim POST JSON: { title, text, secret }
+// Mireng mengirim POST JSON: { id, ts, title, text, secret }
 // Contoh text: "Rp 1.037 di Toko Contoh."
+// "id" adalah UUID per notifikasi dan "ts" waktu notifikasi masuk
+// antrean Mireng (epoch ms). Keduanya tambahan: payload lama tanpa
+// id/ts tetap diterima contoh ini.
 //
 // Teks berpenanda "(tes)" (tombol tes Mireng, nominal Rp 999.999.999)
 // BUKAN pembayaran: contoh ini mencatatnya sebagai tes, membalas 200
 // supaya Mireng tidak retry, dan tidak menganggapnya pembayaran.
 // Server aslimu juga wajib mengabaikan penanda "(tes)" seperti itu.
 //
-// Di aplikasi aslimu, setelah secret cocok dan nominal terbaca,
-// cocokkan nominal itu dengan order yang masih pending (mis. nominal
-// unik Rp1.000 + kode), tandai lunas SEKALI saja (idempoten: notifikasi
-// yang sama bisa terkirim ulang), lalu balas 200.
+// Mireng menyimpan notifikasi di antrean persisten dan mengirim ulang
+// sampai server membalas 2xx, jadi POST yang sama BISA sampai lebih
+// dari sekali (mis. server memproses lalu koneksi putus sebelum balasan
+// sampai). Karena itu server wajib menolak duplikat berdasarkan "id"
+// DAN menandai order lunas secara idempoten.
+//
+// Di aplikasi aslimu, setelah secret cocok dan id belum pernah
+// diproses, cocokkan nominal dengan order yang masih pending (mis.
+// nominal unik Rp1.000 + kode), tandai lunas SEKALI saja, dan simpan
+// id-nya BERSAMAAN/SETELAH pelunasan berhasil — jangan catat id
+// sebelum pemrosesan: bila pemrosesan gagal, retry Mireng harus
+// diproses ulang, bukan dibalas duplicate. Baru setelah itu balas 200.
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 
 const SECRET = process.env.WEBHOOK_SECRET;
 if (!SECRET) { console.error("Set WEBHOOK_SECRET dulu."); process.exit(1); }
 const PORT = Number(process.env.PORT || 8787);
+
+// Id yang sudah diproses, untuk menolak pengiriman ulang dari antrean
+// Mireng. Contoh ini menyimpannya di memori (hilang saat restart dan
+// dibatasi 10.000 id tertua dibuang); di production simpan id di
+// database bersama status order-nya, dalam satu transaksi, supaya
+// dedup tetap berlaku setelah server restart.
+const idSudahDiproses = new Set();
+const MAKS_ID_INGAT = 10000;
 
 function secretCocok(dikirim) {
   const a = Buffer.from(String(dikirim ?? ""));
@@ -48,12 +67,40 @@ createServer((req, res) => {
     }
     if (!secretCocok(body.secret)) { res.writeHead(401).end(); return; }
 
+    // Dedup berdasarkan id antrean Mireng. Payload lama tanpa id (atau
+    // id bukan string wajar) tetap diterima seperti sebelumnya.
+    const id = typeof body.id === "string" && body.id.length > 0 && body.id.length <= 128
+      ? body.id : null;
+    if (id !== null && idSudahDiproses.has(id)) {
+      console.log("Duplikat diabaikan (id sudah diproses):", { id, text: body.text });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, duplicate: true, nominal: null }));
+      return;
+    }
+    // PENTING: id dicatat SETELAH pemrosesan berhasil (lihat
+    // catatId() di bawah), bukan di sini. Mencatatnya sebelum
+    // pelunasan berarti kegagalan pemrosesan (DB error, order tidak
+    // ketemu) membuat retry Mireng dibalas duplicate:true dan item
+    // dihapus dari antrean padahal order belum pernah lunas.
+    // Handler ini sinkron penuh (tanpa await setelah body terbaca),
+    // jadi pencatatan di akhir tetap atomik terhadap duplikat
+    // bersamaan di Node.
+    const catatId = () => {
+      if (id === null) return;
+      idSudahDiproses.add(id);
+      if (idSudahDiproses.size > MAKS_ID_INGAT) {
+        // Set menjaga urutan masuk: buang yang tertua.
+        idSudahDiproses.delete(idSudahDiproses.values().next().value);
+      }
+    };
+
     const text = String(body.text ?? "");
     if (text.includes("(tes)")) {
       // Tombol tes Mireng: catat saja, balas 200, JANGAN dianggap
       // pembayaran / jangan cocokkan dengan order mana pun.
       console.log("Tes webhook diterima (diabaikan, bukan pembayaran):",
         { title: body.title, text: body.text });
+      catatId();
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, test: true, nominal: null }));
       return;
@@ -71,8 +118,13 @@ createServer((req, res) => {
     console.log("Pembayaran masuk:", { title: body.title, text: body.text, nominal });
 
     // TODO: cocokkan `nominal` dengan order pending di database-mu,
-    // tandai lunas secara idempoten di sini.
+    // tandai lunas secara idempoten di sini. Di production, simpan
+    // `id` bersamaan dengan penandaan lunas itu (satu transaksi)
+    // menggantikan Set in-memory di atas. Bila pemrosesanmu bisa
+    // gagal, balas 5xx dan JANGAN catat id-nya: Mireng akan
+    // mengirim ulang item yang sama untuk diproses lagi.
 
+    catatId(); // setelah pemrosesan berhasil, sebelum balas 200
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, nominal }));
   });

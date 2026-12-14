@@ -42,11 +42,15 @@ public class MainActivity extends Activity {
             "Kata kunci notifikasi",
             p.getString("keyword", PaymentListener.DEFAULT_KEYWORD));
 
+        // commit(), bukan apply(): konfigurasi jarang disimpan dan
+        // murah; item tes masuk antrean secara sinkron, jadi URL/secret
+        // hasil edit tidak boleh kalah persisten dari itemnya bila
+        // proses mati tepat setelah tombol tes ditekan.
         Runnable saveConfig = () -> p.edit()
                 .putString("url", url.getText().toString().trim())
                 .putString("secret", secret.getText().toString().trim())
                 .putString("package", pkg.getText().toString().trim())
-                .putString("keyword", keyword.getText().toString().trim()).apply();
+                .putString("keyword", keyword.getText().toString().trim()).commit();
         Button save = new Button(this); save.setText("Simpan");
         save.setOnClickListener(v -> {
             saveConfig.run();
@@ -120,11 +124,19 @@ public class MainActivity extends Activity {
     }
 
     private void refreshLast() {
-        if (last != null) last.setText("\nTerakhir: " + p.getString("last", "-"));
+        if (last != null) last.setText("\nTerakhir: " + p.getString("last", "-")
+            + "\nAntrean menunggu: " + PaymentListener.queueSize(this));
     }
 
     @Override protected void onResume() {
         super.onResume();
+        // Membuka aplikasi adalah pemicu flush: antrean tertinggal
+        // (server sempat mati, konfigurasi baru dibetulkan) dikirim lagi.
+        PaymentListener.flush(this);
         refreshLast();
+        // Hasil flush async; refresh lagi supaya jumlah antrean dan
+        // baris "Terakhir:" tidak basi.
+        for (long d : new long[]{3000, 8000, 15000})
+            last.postDelayed(this::refreshLast, d);
     }
 }

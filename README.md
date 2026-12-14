@@ -10,7 +10,7 @@ meneruskannya ke webhook milikmu. Dengan itu servermu bisa memverifikasi
 pembayaran QRIS secara otomatis, tanpa payment gateway, tanpa MacroDroid,
 dan tanpa APK modifikasi yang tidak jelas isinya.
 
-> *Mireng is a tiny Android app (2 Java files, no libraries, ~17 KB APK)
+> *Mireng is a tiny Android app (2 Java files, no libraries, ~21 KB APK)
 > that listens for merchant payment notifications (GoPay Merchant QRIS by
 > default) and forwards them as a JSON POST to your webhook, so your server
 > can confirm QRIS payments automatically.*
@@ -25,7 +25,7 @@ sequenceDiagram
     participant Server as Server kamu
     Pembeli->>Merchant: Bayar QRIS (mis. Rp1.037)
     Merchant->>Mireng: Notifikasi "Pembayaran QRIS statis diterima / Rp 1.037 di Toko Contoh."
-    Mireng->>Server: POST {title, text, secret}
+    Mireng->>Server: POST {id, ts, title, text, secret}
     Server->>Server: Cek secret, baca nominal, cocokkan order pending Rp1.037
     Server-->>Mireng: HTTP 200 (order ditandai lunas)
 ```
@@ -38,7 +38,7 @@ Mireng hanya mengantar notifikasinya; pencocokan order adalah tugas servermu
 
 ## Fitur
 
-- **Kecil dan bisa diaudit** — 2 file Java, tanpa library luar, APK belasan KB.
+- **Kecil dan bisa diaudit** — 2 file Java, tanpa library luar, APK sekitar 21 KB.
   Seluruh logika dengar-dan-kirim ada di
   [`PaymentListener.java`](src/id/mireng/app/PaymentListener.java).
 - **Sempit dengan sengaja** — hanya package aplikasi yang kamu atur
@@ -48,7 +48,17 @@ Mireng hanya mengantar notifikasinya; pencocokan order adalah tugas servermu
 - **Bisa diganti target** — package dan kata kunci bisa diubah di layar
   utama, jadi aplikasi merchant lain pun bisa, selama format notifikasinya
   memuat nominal.
-- **Retry 3x** dengan jeda naik bila webhook gagal dihubungi.
+- **Antrean persisten** — notifikasi yang cocok disimpan dulu di HP
+  (maks 100, urutan FIFO) dan baru dihapus setelah server membalas
+  2xx (atau menolak isi payloadnya: 400/413/422). Server mati, HP
+  restart, atau konfigurasi belum beres (termasuk secret salah/401)
+  tidak menghilangkan pembayaran: item menunggu dan dikirim ulang dengan
+  backoff (30 detik, 2, 5, 15, lalu 30 menit) dan pada pemicu
+  berikutnya (notifikasi baru, listener terhubung, aplikasi dibuka,
+  tombol tes). Jumlah yang menunggu tampil di layar utama.
+- **ID idempotensi** — tiap notifikasi membawa `id` UUID yang sama
+  pada setiap pengiriman ulang, supaya server bisa menolak duplikat
+  dengan pasti.
 - **Izin minimal** — hanya `INTERNET` dan
   `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`. Tanpa SMS, kontak, lokasi,
   accessibility, atau overlay.
@@ -90,8 +100,12 @@ cukup untuk pemakaian sendiri.
 > **Peringatan update APK dari CI:** setiap run Actions membuat debug
 > keystore baru, jadi tanda tangan (signature) APK antar-run berbeda.
 > Memasang APK CI yang lebih baru di atas yang lama akan gagal
-> (signature mismatch) — kamu harus **uninstall dulu** (konfigurasi
-> URL/secret ikut hilang dan perlu diisi ulang). Untuk update yang
+> (signature mismatch) — kamu harus **uninstall dulu**, dan uninstall
+> menghapus konfigurasi URL/secret **serta antrean pembayaran yang
+> belum terkirim**. Sebelum uninstall, buka Mireng dan pastikan
+> **Antrean menunggu: 0**; kalau masih di atas 0, betulkan dulu
+> server/konfigurasinya sampai antrean terkirim, atau pembayaran
+> tertunda itu ikut terbuang. Untuk update yang
 > mulus tanpa uninstall, build sendiri dengan keystore tetap milikmu
 > seperti di bawah.
 
@@ -173,8 +187,13 @@ Di HP listener, buka **Mireng**, lalu:
    masuk → Mireng meneruskan → servermu menandai order lunas. Selesai:
    biarkan HP itu menyala, online, dan terhubung charger.
 
-Konfigurasi tersimpan lokal di HP itu saja (`allowBackup=false`), tidak
-dikirim ke mana pun selain secret yang ikut di body webhook ke servermu.
+Konfigurasi dan antrean tersimpan lokal di HP itu saja
+(`allowBackup=false`), tidak dikirim ke mana pun selain secret yang
+ikut di body webhook ke servermu. Layar utama menampilkan baris
+**Antrean menunggu:** — angka di atas 0 berarti ada notifikasi yang
+belum berhasil terkirim (server mati, konfigurasi salah, dsb.) dan
+akan dicoba lagi otomatis; membuka aplikasi juga memicu pengiriman
+ulang.
 
 ## Format webhook
 
@@ -182,25 +201,61 @@ Mireng mengirim `POST` dengan `Content-Type: application/json`:
 
 ```json
 {
+  "id": "3f6b2c1e-0000-4000-8000-000000000000",
+  "ts": 1765680000000,
   "title": "Pembayaran QRIS statis diterima",
   "text": "Rp 1.037 di Toko Contoh.",
   "secret": "secret-acak-panjang-milikmu"
 }
 ```
 
-- Balas **HTTP 2xx** bila diterima. Bila gagal (error jaringan atau
-  HTTP 5xx), Mireng mencoba lagi: total 3x percobaan dengan jeda
-  5 detik lalu 10 detik antar-percobaan. HTTP 4xx (mis. 401 secret
-  salah) tidak di-retry karena tidak akan berubah, kecuali 408/429.
-- **Redirect (HTTP 3xx) tidak diikuti** dan tidak di-retry. URL webhook
-  harus endpoint final yang langsung menjawab — bukan alamat yang
-  me-redirect (mis. http→https di proxy, atau trailing-slash redirect).
+`id` adalah UUID per notifikasi (sama pada setiap pengiriman ulang
+item yang sama) dan `ts` waktu notifikasi masuk antrean Mireng
+(epoch milidetik). Keduanya field tambahan — server lama yang hanya
+membaca `{title, text, secret}` tetap jalan.
+
+- Balas **HTTP 2xx** bila diterima; hanya setelah itu item dihapus
+  dari antrean persisten Mireng. Kegagalan sementara (error jaringan,
+  HTTP 5xx, 408, 429) membuat item **tetap di antrean** dan dikirim
+  ulang dengan backoff 30 detik, 2, 5, 15, lalu 30 menit dalam satu
+  proses, dan lagi pada pemicu berikutnya (notifikasi baru, listener
+  terhubung lagi, aplikasi dibuka, tombol tes). Antrean urut FIFO:
+  item yang gagal sementara memblokir item di belakangnya supaya
+  urutan pembayaran tidak tertukar. Maksimal 100 item; bila penuh,
+  item tertua yang tidak sedang dikirim dibuang (item yang sedang
+  dalam proses kirim dilindungi, jadi yang terbuang bisa jadi item
+  tertua kedua). Notifikasi baru yang masuk saat server mati juga
+  membangunkan pengiriman ulang lebih awal dari jadwal backoff
+  (dengan jeda minimum 10 detik antarpercobaan), jadi selama
+  notifikasi terus berdatangan, item terdepan bisa dicoba lagi
+  kira-kira tiap 10 detik.
+- **Penolakan karena konfigurasi tidak membuang item**: HTTP 401/403
+  (secret salah atau baru dirotasi), 404 (path URL salah), 3xx
+  (endpoint me-redirect), dan 4xx lain selain 408/429 membuat item
+  **tetap di antrean** — sama seperti URL/secret yang belum diisi atau
+  URL non-`https://`. Flush berhenti dan baris **Terakhir:** menyebut
+  alasannya; betulkan konfigurasi, lalu buka Mireng (atau tekan tombol
+  tes) dan semua item terkirim dengan `id` yang sama. Konsekuensinya
+  antrean bisa macet di item pertama selama konfigurasi salah — itu
+  disengaja dan terlihat dari **Antrean menunggu:**, lebih baik
+  daripada pembayaran hilang diam-diam.
+- **Yang dibuang permanen hanya penolakan atas isi payload**: HTTP
+  400, 413, dan 422 tidak akan berubah oleh perbaikan konfigurasi
+  apa pun, jadi itemnya dibuang dan dicatat di baris **Terakhir:**
+  supaya tidak memblokir antrean selamanya.
+- **Redirect (HTTP 3xx) tidak diikuti.** URL webhook harus endpoint
+  final yang langsung menjawab — bukan alamat yang me-redirect
+  (mis. http→https di proxy, atau trailing-slash redirect).
 - Teks berpenanda `(tes)` adalah kiriman tombol tes
   (`Rp 999.999.999 di Toko Contoh. (tes)`), **bukan pembayaran**: catat
   saja sebagai tes, balas 200, dan jangan cocokkan dengan order mana pun.
-- Notifikasi yang sama bisa sampai lebih dari sekali (retry, notifikasi
-  diperbarui). Server **wajib idempoten**: order yang sudah lunas tidak
-  boleh dikreditkan dua kali.
+- Notifikasi yang sama **bisa sampai lebih dari sekali**: antrean
+  mengirim ulang sampai menerima 2xx, jadi bila server sudah memproses
+  tapi balasannya hilang di jalan, POST yang sama datang lagi dengan
+  `id` yang sama. Server **wajib menolak duplikat berdasarkan `id`**
+  (simpan id yang sudah diproses secara persisten, bersama status
+  order) dan tetap idempoten: order yang sudah lunas tidak boleh
+  dikreditkan dua kali.
 - Judul/isi persisnya mengikuti aplikasi merchant dan bisa berubah
   sewaktu-waktu oleh penyedianya. Parse nominalnya secara toleran,
   jangan bergantung pada satu kalimat persis.
@@ -216,9 +271,16 @@ WEBHOOK_SECRET=secret-acak-panjang node examples/server.mjs
 ```
 
 Contoh ini sudah mengabaikan kiriman tes berpenanda `(tes)` (dicatat
-sebagai tes, dibalas 200, tidak dianggap pembayaran). Tinggal isi
-bagian `TODO`-nya: cocokkan nominal dengan order pending di
-database-mu dan tandai lunas secara idempoten. Untuk production taruh di
+sebagai tes, dibalas 200, tidak dianggap pembayaran) dan menolak
+duplikat berdasarkan `id` (pengiriman ulang dibalas 200 dengan
+`duplicate: true`). Contoh ini mencatat `id` **setelah** pemrosesan
+berhasil — jangan catat id sebelum pelunasan, atau kegagalan
+pemrosesan akan membuat retry dibalas duplikat padahal order belum
+lunas. Dedup contoh ini in-memory — di production simpan
+id di database bersama status order, dalam satu transaksi, supaya
+tetap berlaku setelah server restart. Tinggal isi bagian `TODO`-nya:
+cocokkan nominal dengan order pending di database-mu dan tandai lunas
+secara idempoten. Untuk production taruh di
 belakang HTTPS (reverse proxy / platform hosting-mu) — jangan expose
 HTTP polos ke internet.
 
@@ -241,9 +303,10 @@ Baca juga [SECURITY.md](SECURITY.md). Intinya:
 
 | Gejala | Kemungkinan penyebab & perbaikan |
 | --- | --- |
+| Antrean menunggu tidak turun ke 0 | Server/webhook belum membalas 2xx: cek URL, secret, dan log server, lalu buka Mireng (membuka aplikasi memicu kirim ulang). Baris **Terakhir:** menyebut alasan terakhir. Item tetap aman di antrean; yang dibuang permanen hanya penolakan isi payload (400/413/422), sedangkan 401/403/404/3xx berarti konfigurasi perlu dibetulkan lalu buka Mireng lagi. |
 | Tes webhook bukan HTTP 200 | URL/secret tidak sama dengan server, server belum deploy, atau endpoint menolak. Cek log server. |
 | Tes gagal SSL/handshake padahal URL benar | HP listener terlalu tua untuk sertifikat HTTPS servermu (root CA lama di Android lama). Pakai HP yang lebih baru, atau server dengan rantai sertifikat yang diterima HP itu. |
-| Tes berhenti di HTTP 3xx | URL webhook me-redirect; Mireng tidak mengikuti redirect. Pakai URL endpoint final yang langsung menjawab 200. |
+| Tes berhenti di HTTP 3xx | URL webhook me-redirect; Mireng tidak mengikuti redirect dan item tetap di antrean. Pakai URL endpoint final yang langsung menjawab 200, lalu buka Mireng lagi untuk mengirim ulang antrean. |
 | Akses notifikasi Mireng abu-abu / tidak bisa diaktifkan (Android 13+) | Itu *restricted setting* untuk aplikasi sideload. Pengaturan → Aplikasi → Mireng → ⋮ → **Izinkan pengaturan terbatas**, baru aktifkan akses notifikasinya. |
 | Tes 200 tapi pembayaran asli tidak diteruskan | Akses notifikasi Mireng belum aktif (di Android 13+ cek *restricted setting* di atas), izin notifikasi aplikasi merchant belum diberikan/dimatikan, atau kata kunci tidak cocok dengan teks notifikasi. |
 | Kadang telat / hilang saat layar mati | Optimasi baterai mematikan Mireng atau aplikasi merchant. Izinkan jalan di latar belakang untuk keduanya; di HP merek tertentu aktifkan autostart dan kunci aplikasinya. |

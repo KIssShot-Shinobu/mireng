@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android < 8.0: mipmap menunjuk vektor legacy; v26+ ditimpa adaptive icon. -->
+<resources>
+    <item name="ic_launcher" type="mipmap">@drawable/ic_launcher</item>
+    <item name="ic_launcher_round" type="mipmap">@drawable/ic_launcher</item>
+</resources>

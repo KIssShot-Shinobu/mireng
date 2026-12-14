@@ -29,7 +29,7 @@ ANDROID_JAR="$(ls "$SDK"/platforms/android-*/android.jar 2>/dev/null | sort -V |
   exit 1
 }
 
-rm -rf build/classes build/dex
+rm -rf build/classes build/dex build/res.zip
 mkdir -p build/classes build/dex
 
 echo "==> javac"
@@ -46,10 +46,13 @@ while IFS= read -r -d '' f; do CLASS_FILES+=("$f"); done \
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 21 --output build/dex \
   "${CLASS_FILES[@]}"
 
+echo "==> aapt2 compile res"
+"$BT/aapt2" compile --dir res -o build/res.zip
+
 echo "==> aapt2 link"
-"$BT/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml \
+"$BT/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml build/res.zip \
   --min-sdk-version 21 --target-sdk-version 25 \
-  --version-code 1 --version-name 1.0.0 \
+  --version-code 2 --version-name 1.1.0 \
   -o build/unsigned.apk
 
 echo "==> masukkan classes.dex"
