@@ -10,9 +10,12 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.widget.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class MainActivity extends Activity {
     private TextView last;
+    private TextView queueView;
     private SharedPreferences p;
 
     @Override protected void onCreate(Bundle b) {
@@ -103,6 +106,23 @@ public class MainActivity extends Activity {
         });
         root.addView(test);
 
+        Button resend = new Button(this); resend.setText("Kirim Ulang Antrean");
+        resend.setOnClickListener(v -> {
+            saveConfig.run();
+            if (PaymentListener.queueSize(this) == 0) {
+                Toast.makeText(this, "Antrean kosong", Toast.LENGTH_SHORT).show();
+            } else {
+                PaymentListener.flush(this);
+                Toast.makeText(this, "Mengirim ulang antrean...", Toast.LENGTH_SHORT).show();
+            }
+            for (long d : new long[]{3000, 8000, 15000})
+                last.postDelayed(this::refreshLast, d);
+        });
+        root.addView(resend);
+
+        queueView = new TextView(this);
+        root.addView(queueView);
+
         last = new TextView(this);
         root.addView(last);
         setContentView(new ScrollView(this) {{ addView(root); }});
@@ -126,6 +146,26 @@ public class MainActivity extends Activity {
     private void refreshLast() {
         if (last != null) last.setText("\nTerakhir: " + p.getString("last", "-")
             + "\nAntrean menunggu: " + PaymentListener.queueSize(this));
+        if (queueView == null) return;
+        JSONArray q = PaymentListener.queueSnapshot(this);
+        if (q.length() == 0) {
+            queueView.setText("\nAntrean: kosong");
+            return;
+        }
+        StringBuilder sb = new StringBuilder("\nAntrean (tertua dulu):");
+        for (int i = 0; i < q.length(); i++) {
+            JSONObject item = q.optJSONObject(i);
+            if (item == null) continue;
+            String text = item.optString("text");
+            if (text.length() > 80) text = text.substring(0, 80) + "...";
+            sb.append("\n").append(i + 1).append(". ")
+              .append(new java.util.Date(item.optLong("ts")))
+              .append(" | attempt ").append(item.optInt("attempt", 0))
+              .append(" | ").append(text);
+            String error = item.optString("last_error");
+            if (!error.isEmpty()) sb.append("\n   menunggu: ").append(error);
+        }
+        queueView.setText(sb.toString());
     }
 
     @Override protected void onResume() {

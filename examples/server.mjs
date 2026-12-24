@@ -2,7 +2,7 @@
 //
 //   WEBHOOK_SECRET=secret-acak-panjang node examples/server.mjs
 //
-// Mireng mengirim POST JSON: { id, ts, title, text, secret }
+// Mireng mengirim POST JSON: { id, event_id, attempt, ts, title, text, secret }
 // Contoh text: "Rp 1.037 di Toko Contoh."
 // "id" adalah UUID per notifikasi dan "ts" waktu notifikasi masuk
 // antrean Mireng (epoch ms). Keduanya tambahan: payload lama tanpa
@@ -69,8 +69,10 @@ createServer((req, res) => {
 
     // Dedup berdasarkan id antrean Mireng. Payload lama tanpa id (atau
     // id bukan string wajar) tetap diterima seperti sebelumnya.
-    const id = typeof body.id === "string" && body.id.length > 0 && body.id.length <= 128
-      ? body.id : null;
+    const rawId = typeof body.event_id === "string" ? body.event_id : body.id;
+    const id = typeof rawId === "string" && rawId.length > 0 && rawId.length <= 128
+      ? rawId : null;
+    const attempt = Number.isInteger(body.attempt) ? body.attempt : null;
     if (id !== null && idSudahDiproses.has(id)) {
       console.log("Duplikat diabaikan (id sudah diproses):", { id, text: body.text });
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -115,7 +117,7 @@ createServer((req, res) => {
       console.warn("PERINGATAN: nominal tidak terbaca dari teks notifikasi!",
         { title: body.title, text: body.text });
     }
-    console.log("Pembayaran masuk:", { title: body.title, text: body.text, nominal });
+    console.log("Pembayaran masuk:", { title: body.title, text: body.text, nominal, attempt });
 
     // TODO: cocokkan `nominal` dengan order pending di database-mu,
     // tandai lunas secara idempoten di sini. Di production, simpan
