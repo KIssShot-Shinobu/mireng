@@ -82,13 +82,21 @@ public class PaymentListener extends NotificationListenerService {
         String keyword = p.getString("keyword", DEFAULT_KEYWORD);
         if (keyword != null && !keyword.trim().isEmpty()
                 && !(title + " " + text + " " + bigText).contains(keyword.trim())) return;
+        Health.recordNotificationCaptured(this);
         send(this, title, text);
     }
 
     @Override public void onListenerConnected() {
+        Health.recordListenerConnected(this);
         // Listener baru terhubung (mis. setelah HP restart): kirim
         // antrean yang mungkin tertinggal.
         flush(this);
+    }
+
+    @Override public void onListenerDisconnected() {
+        // Kegagalan diam-diam yang paling berbahaya: catat, coba
+        // sambung ulang otomatis, dan peringatkan lokal bila tetap mati.
+        Health.recordListenerDisconnected(this);
     }
 
     private static String str(CharSequence cs) { return cs == null ? "" : cs.toString(); }
@@ -104,20 +112,26 @@ public class PaymentListener extends NotificationListenerService {
      * Masukkan satu notifikasi ke antrean persisten, lalu flush.
      * Item tersimpan dulu (commit sinkron) sebelum percobaan kirim
      * pertama, jadi proses mati di tengah jalan tidak menghilangkannya.
+     *
+     * Mengembalikan id event (null bila gagal masuk antrean) supaya
+     * tombol tes bisa melacak event-nya sendiri di layar kesehatan.
      */
-    static void send(Context ctx, String title, String text) {
+    static String send(Context ctx, String title, String text) {
         SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
+        String id = UUID.randomUUID().toString();
         synchronized (LOCK) {
             JSONArray q = loadQueue(p);
             try {
                 q.put(new JSONObject()
-                    .put("id", UUID.randomUUID().toString())
+                    .put("id", id)
                     .put("title", title)
                     .put("text", text)
+                    .put("attempt", 0)
+                    .put("last_error", "")
                     .put("ts", System.currentTimeMillis()));
             } catch (Exception e) {
                 log(p, "Gagal masuk antrean: " + e.getMessage());
-                return;
+                return null;
             }
             // Antrean penuh: buang yang tertua supaya yang terbaru
             // (paling mungkin masih relevan) tetap terkirim — tapi
@@ -139,7 +153,18 @@ public class PaymentListener extends NotificationListenerService {
             }
             saveQueue(p, q);
         }
+        Health.checkQueueWarning(ctx);
         flush(ctx);
+        return id;
+    }
+
+    /** Salinan antrean untuk ditampilkan di UI (tertua dulu). */
+    static JSONArray queueSnapshot(Context ctx) {
+        SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
+        synchronized (LOCK) {
+            try { return new JSONArray(loadQueue(p).toString()); }
+            catch (Exception e) { return new JSONArray(); }
+        }
     }
 
     /** Jumlah item yang masih menunggu di antrean. */
@@ -209,6 +234,9 @@ public class PaymentListener extends NotificationListenerService {
                 // salah BUKAN alasan membuang item.
                 String url = p.getString("url", ""), secret = p.getString("secret", "");
                 if (url.isEmpty() || secret.isEmpty()) {
+                    Health.recordWebhookAttempt(ctx, head.optString("id"), 0,
+                        "URL/secret belum diisi");
+                    setLastError(p, head, "URL/secret belum diisi");
                     log(p, "URL/secret belum diisi — " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
@@ -218,6 +246,9 @@ public class PaymentListener extends NotificationListenerService {
                 // usesCleartextTraffic=false di manifest baru berlaku
                 // API 23+, jadi guard ini menutup API 21-22.
                 if (!url.toLowerCase(Locale.ROOT).startsWith("https://")) {
+                    Health.recordWebhookAttempt(ctx, head.optString("id"), 0,
+                        "URL harus https://");
+                    setLastError(p, head, "URL harus https://");
                     log(p, "URL harus https:// (ditolak) — " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
@@ -225,18 +256,29 @@ public class PaymentListener extends NotificationListenerService {
                 }
 
                 int code;
+                String attemptError = "";
+                // Nomor attempt dinaikkan dan disimpan SEBELUM POST:
+                // proses mati di tengah kirim tetap terhitung, dan
+                // server melihat attempt yang naik pada event_id yang
+                // sama (sinyal retry, bukan pembayaran baru).
+                bumpAttempt(p, head);
                 long attemptStart = System.currentTimeMillis();
                 try {
                     code = post(url, secret, head);
                 } catch (Exception e) {
                     code = -1;
+                    attemptError = String.valueOf(e.getMessage());
+                    setLastError(p, head, "Gagal kirim: " + e.getMessage());
                     log(p, "Gagal kirim " + head.optString("text") + ": " + e.getMessage()
                         + " — tetap di antrean (" + queueSize(ctx) + " menunggu)");
                 }
+                Health.recordWebhookAttempt(ctx, head.optString("id"), code, attemptError);
 
                 if (code >= 200 && code < 300) {
+                    Health.recordWebhookSuccess(ctx, head.optString("id"), code);
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code);
                     removeFromQueue(p, head.optString("id"));
+                    Health.checkQueueWarning(ctx);
                     clearInFlight(head);
                     backoff = 0;
                     continue;
@@ -245,6 +287,7 @@ public class PaymentListener extends NotificationListenerService {
                 // dibuang permanen: 400/413/422 tidak akan berubah oleh
                 // perbaikan konfigurasi apa pun.
                 if (code == 400 || code == 413 || code == 422) {
+                    setLastError(p, head, "HTTP " + code + " (payload ditolak permanen)");
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code
                         + " (payload ditolak permanen, dibuang dari antrean)");
                     removeFromQueue(p, head.optString("id"));
@@ -262,6 +305,7 @@ public class PaymentListener extends NotificationListenerService {
                 // semuanya dengan id yang sama. Antrean yang macet
                 // terlihat di UI; pembayaran yang terbuang tidak.
                 if (code >= 300 && code < 500 && code != 408 && code != 429) {
+                    setLastError(p, head, "HTTP " + code + " — cek URL/secret");
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code
                         + " — cek URL/secret; " + queueSize(ctx)
                         + " item tetap di antrean");
@@ -273,6 +317,7 @@ public class PaymentListener extends NotificationListenerService {
                 // di item ini — jangan lompat ke item berikutnya (FIFO) —
                 // tunggu backoff, lalu coba lagi item yang sama.
                 if (code > 0) {
+                    setLastError(p, head, "HTTP " + code);
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code
                         + " — tetap di antrean (" + queueSize(ctx) + " menunggu)");
                 }
@@ -318,32 +363,107 @@ public class PaymentListener extends NotificationListenerService {
         }
     }
 
-    /** Satu percobaan POST. Mengembalikan kode HTTP. */
+    /**
+     * Satu percobaan POST. Mengembalikan kode HTTP.
+     *
+     * Selain field "secret" di body (dipertahankan selama masa
+     * transisi supaya server lama tetap jalan), request membawa
+     * tanda tangan HMAC-SHA256 di header:
+     *   X-Mireng-Timestamp: <epoch ms saat percobaan kirim ini>
+     *   X-Mireng-Signature: sha256=<hex HMAC(secret, timestamp + "." + body)>
+     * Server yang sudah mendukung HMAC wajib memverifikasi tanda
+     * tangan itu (constant-time) dan menolak timestamp yang terlalu
+     * tua (mis. > 5 menit) supaya request lama tidak bisa di-replay.
+     * Timestamp adalah waktu KIRIM, bukan "ts" notifikasi: item yang
+     * menunggu lama di antrean tetap bertanda tangan segar pada tiap
+     * percobaan ulang, jadi batas umur tidak membuang pembayaran sah.
+     */
     private static int post(String url, String secret, JSONObject item) throws Exception {
+        // "id" dipertahankan untuk server lama; "event_id" adalah nama
+        // yang sama untuk dedupe, "attempt" naik tiap percobaan kirim
+        // event yang sama. Title/text dikirim apa adanya (raw): parsing
+        // nominal urusan server, event yang tidak terbaca nominalnya
+        // tetap sampai, bukan dibuang di HP.
         JSONObject body = new JSONObject()
             .put("id", item.optString("id"))
+            .put("event_id", item.optString("id"))
+            .put("attempt", item.optInt("attempt", 1))
             .put("ts", item.optLong("ts"))
             .put("title", item.optString("title"))
             .put("text", item.optString("text"))
             .put("secret", secret);
+        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        String timestamp = Long.toString(System.currentTimeMillis());
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod("POST");
         // Redirect tidak diikuti: URL webhook harus endpoint final,
         // bukan alamat yang me-redirect (3xx).
         c.setInstanceFollowRedirects(false);
         c.setRequestProperty("Content-Type", "application/json");
+        c.setRequestProperty("X-Mireng-Timestamp", timestamp);
+        c.setRequestProperty("X-Mireng-Signature",
+            "sha256=" + hmacSha256Hex(secret, timestamp + "." + body.toString()));
         c.setConnectTimeout(10000); c.setReadTimeout(10000);
         c.setDoOutput(true);
         try (OutputStream os = c.getOutputStream()) {
-            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            os.write(payload);
         }
         int code = c.getResponseCode();
         c.disconnect();
         return code;
     }
 
+    /** HMAC-SHA256 sebagai hex huruf kecil. */
+    private static String hmacSha256Hex(String secret, String data) throws Exception {
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(
+            secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] digest = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) sb.append(String.format(Locale.ROOT, "%02x", b));
+        return sb.toString();
+    }
+
     // --- Antrean persisten: JSON array di SharedPreferences "cfg" ---
     // Semua pemanggil memegang LOCK.
+
+    /** Naikkan attempt item ini di antrean persisten, sebelum POST. */
+    private static void bumpAttempt(SharedPreferences p, JSONObject head) {
+        synchronized (LOCK) {
+            JSONArray q = loadQueue(p);
+            for (int i = 0; i < q.length(); i++) {
+                JSONObject item = q.optJSONObject(i);
+                if (item != null && head.optString("id").equals(item.optString("id"))) {
+                    int attempt = item.optInt("attempt", 0) + 1;
+                    try {
+                        item.put("attempt", attempt);
+                        item.put("last_attempt_ts", System.currentTimeMillis());
+                        head.put("attempt", attempt);
+                    } catch (Exception ignored) {}
+                    saveQueue(p, q);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** Catat penyebab item ini masih menunggu, untuk UI antrean. */
+    private static void setLastError(SharedPreferences p, JSONObject head, String error) {
+        synchronized (LOCK) {
+            JSONArray q = loadQueue(p);
+            for (int i = 0; i < q.length(); i++) {
+                JSONObject item = q.optJSONObject(i);
+                if (item != null && head.optString("id").equals(item.optString("id"))) {
+                    try {
+                        item.put("last_error", error == null ? "" : error);
+                        head.put("last_error", error == null ? "" : error);
+                    } catch (Exception ignored) {}
+                    saveQueue(p, q);
+                    return;
+                }
+            }
+        }
+    }
 
     private static void clearInFlight(JSONObject head) {
         synchronized (LOCK) {

@@ -10,9 +10,13 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.widget.*;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 public class MainActivity extends Activity {
+    private TextView health;
     private TextView last;
+    private TextView queueView;
     private SharedPreferences p;
 
     @Override protected void onCreate(Bundle b) {
@@ -27,6 +31,9 @@ public class MainActivity extends Activity {
         info.setText("Mireng\nMeneruskan notifikasi pembayaran merchant "
             + "(bawaan: GoPay Merchant, \"Pembayaran QRIS\") ke webhook milikmu.\n");
         root.addView(info);
+
+        health = new TextView(this);
+        root.addView(health);
 
         EditText url = field(root, "URL webhook (wajib https://)",
             "https://domainmu.example/webhook", p.getString("url", ""));
@@ -87,6 +94,25 @@ public class MainActivity extends Activity {
         });
         root.addView(battery);
 
+        Button rebind = new Button(this);
+        rebind.setText("Sambung Ulang Listener (kalau terputus)");
+        rebind.setOnClickListener(v -> {
+            if (!Health.notificationAccessGranted(this)) {
+                Toast.makeText(this, "Beri akses notifikasi dulu (tombol 1)",
+                    Toast.LENGTH_LONG).show();
+            } else if (Health.requestRebind(this)) {
+                Toast.makeText(this, "Menyambung ulang listener…",
+                    Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Android ini tidak mendukung sambung ulang "
+                    + "otomatis: toggle akses notifikasi Mireng off-on di Pengaturan",
+                    Toast.LENGTH_LONG).show();
+            }
+            for (long d : new long[]{2000, 5000, 10000})
+                health.postDelayed(this::refreshLast, d);
+        });
+        root.addView(rebind);
+
         Button test = new Button(this); test.setText("3. Kirim Tes ke Webhook");
         test.setOnClickListener(v -> {
             saveConfig.run(); // tes selalu memakai isi field saat ini
@@ -94,14 +120,36 @@ public class MainActivity extends Activity {
             // berpenanda "(tes)": server wajib mengabaikannya (contoh
             // server melakukannya), jadi menekan tes saat sistem sudah
             // live tidak bisa melunasi order sungguhan.
-            PaymentListener.send(this,
+            String testId = PaymentListener.send(this,
                 "Pembayaran QRIS statis diterima", "Rp 999.999.999 di Toko Contoh. (tes)");
+            Health.beginTest(this, testId);
+            if (testId == null) Toast.makeText(this,
+                "Event tes gagal masuk antrean — lihat baris Terakhir",
+                Toast.LENGTH_LONG).show();
+            refreshLast();
             // Webhook lambat/timeout + retry bisa makan puluhan detik;
-            // refresh beberapa kali supaya baris "Terakhir:" tidak basi.
-            for (long d : new long[]{3000, 8000, 15000, 30000, 50000})
+            // refresh berkala supaya tiga tahap tes terlihat bergerak.
+            for (long d = 2000; d <= 60000; d += 2000)
                 last.postDelayed(this::refreshLast, d);
         });
         root.addView(test);
+
+        Button resend = new Button(this); resend.setText("Kirim Ulang Antrean");
+        resend.setOnClickListener(v -> {
+            saveConfig.run();
+            if (PaymentListener.queueSize(this) == 0) {
+                Toast.makeText(this, "Antrean kosong", Toast.LENGTH_SHORT).show();
+            } else {
+                PaymentListener.flush(this);
+                Toast.makeText(this, "Mengirim ulang antrean...", Toast.LENGTH_SHORT).show();
+            }
+            for (long d : new long[]{3000, 8000, 15000})
+                last.postDelayed(this::refreshLast, d);
+        });
+        root.addView(resend);
+
+        queueView = new TextView(this);
+        root.addView(queueView);
 
         last = new TextView(this);
         root.addView(last);
@@ -124,8 +172,29 @@ public class MainActivity extends Activity {
     }
 
     private void refreshLast() {
-        if (last != null) last.setText("\nTerakhir: " + p.getString("last", "-")
-            + "\nAntrean menunggu: " + PaymentListener.queueSize(this));
+        if (health != null) health.setText(Health.summary(this)
+            + Health.testSummary(this) + "\n");
+        if (last != null) last.setText("\nTerakhir: " + p.getString("last", "-"));
+        if (queueView == null) return;
+        JSONArray q = PaymentListener.queueSnapshot(this);
+        if (q.length() == 0) {
+            queueView.setText("\nAntrean: kosong");
+            return;
+        }
+        StringBuilder sb = new StringBuilder("\nAntrean (tertua dulu):");
+        for (int i = 0; i < q.length(); i++) {
+            JSONObject item = q.optJSONObject(i);
+            if (item == null) continue;
+            String text = item.optString("text");
+            if (text.length() > 80) text = text.substring(0, 80) + "...";
+            sb.append("\n").append(i + 1).append(". ")
+              .append(new java.util.Date(item.optLong("ts")))
+              .append(" | attempt ").append(item.optInt("attempt", 0))
+              .append(" | ").append(text);
+            String error = item.optString("last_error");
+            if (!error.isEmpty()) sb.append("\n   menunggu: ").append(error);
+        }
+        queueView.setText(sb.toString());
     }
 
     @Override protected void onResume() {
@@ -133,6 +202,7 @@ public class MainActivity extends Activity {
         // Membuka aplikasi adalah pemicu flush: antrean tertinggal
         // (server sempat mati, konfigurasi baru dibetulkan) dikirim lagi.
         PaymentListener.flush(this);
+        Health.checkQueueWarning(this);
         refreshLast();
         // Hasil flush async; refresh lagi supaya jumlah antrean dan
         // baris "Terakhir:" tidak basi.

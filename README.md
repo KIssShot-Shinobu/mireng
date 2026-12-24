@@ -214,6 +214,22 @@ item yang sama) dan `ts` waktu notifikasi masuk antrean Mireng
 (epoch milidetik). Keduanya field tambahan — server lama yang hanya
 membaca `{title, text, secret}` tetap jalan.
 
+Request yang sama juga membawa tanda tangan HMAC-SHA256 di header:
+
+- `X-Mireng-Timestamp` — epoch milidetik saat percobaan kirim ini
+  (bukan `ts` notifikasi; item yang menunggu lama di antrean tetap
+  bertanda tangan segar pada tiap pengiriman ulang).
+- `X-Mireng-Signature` — `sha256=` diikuti hex
+  `HMAC-SHA256(secret, timestamp + "." + body mentah)`.
+
+Server yang sudah mendukung HMAC wajib memverifikasi tanda tangan itu
+secara constant-time dan menolak timestamp yang lebih tua dari
+5 menit, supaya request lama tidak bisa di-replay. Field `secret` di
+body dipertahankan selama masa transisi untuk server lama; setelah
+semua penerima memverifikasi HMAC, field itu akan dihapus. Contoh
+penerima di `examples/server.mjs` sudah memverifikasi HMAC bila
+header-nya ada.
+
 - Balas **HTTP 2xx** bila diterima; hanya setelah itu item dihapus
   dari antrean persisten Mireng. Kegagalan sementara (error jaringan,
   HTTP 5xx, 408, 429) membuat item **tetap di antrean** dan dikirim
