@@ -318,7 +318,21 @@ public class PaymentListener extends NotificationListenerService {
         }
     }
 
-    /** Satu percobaan POST. Mengembalikan kode HTTP. */
+    /**
+     * Satu percobaan POST. Mengembalikan kode HTTP.
+     *
+     * Selain field "secret" di body (dipertahankan selama masa
+     * transisi supaya server lama tetap jalan), request membawa
+     * tanda tangan HMAC-SHA256 di header:
+     *   X-Mireng-Timestamp: <epoch ms saat percobaan kirim ini>
+     *   X-Mireng-Signature: sha256=<hex HMAC(secret, timestamp + "." + body)>
+     * Server yang sudah mendukung HMAC wajib memverifikasi tanda
+     * tangan itu (constant-time) dan menolak timestamp yang terlalu
+     * tua (mis. > 5 menit) supaya request lama tidak bisa di-replay.
+     * Timestamp adalah waktu KIRIM, bukan "ts" notifikasi: item yang
+     * menunggu lama di antrean tetap bertanda tangan segar pada tiap
+     * percobaan ulang, jadi batas umur tidak membuang pembayaran sah.
+     */
     private static int post(String url, String secret, JSONObject item) throws Exception {
         JSONObject body = new JSONObject()
             .put("id", item.optString("id"))
@@ -326,20 +340,36 @@ public class PaymentListener extends NotificationListenerService {
             .put("title", item.optString("title"))
             .put("text", item.optString("text"))
             .put("secret", secret);
+        byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        String timestamp = Long.toString(System.currentTimeMillis());
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod("POST");
         // Redirect tidak diikuti: URL webhook harus endpoint final,
         // bukan alamat yang me-redirect (3xx).
         c.setInstanceFollowRedirects(false);
         c.setRequestProperty("Content-Type", "application/json");
+        c.setRequestProperty("X-Mireng-Timestamp", timestamp);
+        c.setRequestProperty("X-Mireng-Signature",
+            "sha256=" + hmacSha256Hex(secret, timestamp + "." + body.toString()));
         c.setConnectTimeout(10000); c.setReadTimeout(10000);
         c.setDoOutput(true);
         try (OutputStream os = c.getOutputStream()) {
-            os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+            os.write(payload);
         }
         int code = c.getResponseCode();
         c.disconnect();
         return code;
+    }
+
+    /** HMAC-SHA256 sebagai hex huruf kecil. */
+    private static String hmacSha256Hex(String secret, String data) throws Exception {
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(
+            secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] digest = mac.doFinal(data.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) sb.append(String.format(Locale.ROOT, "%02x", b));
+        return sb.toString();
     }
 
     // --- Antrean persisten: JSON array di SharedPreferences "cfg" ---

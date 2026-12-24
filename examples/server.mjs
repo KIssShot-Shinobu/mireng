@@ -26,7 +26,7 @@
 // sebelum pemrosesan: bila pemrosesan gagal, retry Mireng harus
 // diproses ulang, bukan dibalas duplicate. Baru setelah itu balas 200.
 import { createServer } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 
 const SECRET = process.env.WEBHOOK_SECRET;
 if (!SECRET) { console.error("Set WEBHOOK_SECRET dulu."); process.exit(1); }
@@ -43,6 +43,26 @@ const MAKS_ID_INGAT = 10000;
 function secretCocok(dikirim) {
   const a = Buffer.from(String(dikirim ?? ""));
   const b = Buffer.from(SECRET);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Tanda tangan HMAC Mireng: header X-Mireng-Timestamp (epoch ms saat
+// percobaan kirim) dan X-Mireng-Signature: sha256=<hex
+// HMAC-SHA256(secret, timestamp + "." + body mentah)>. Bila header
+// tanda tangan ada, verifikasi itu yang menentukan (secret di body
+// diabaikan); timestamp lebih tua dari 5 menit ditolak supaya
+// request lama tidak bisa di-replay. Tanpa header (Mireng lama),
+// contoh ini jatuh ke pemeriksaan secret di body seperti sebelumnya.
+const MAKS_UMUR_MS = 5 * 60 * 1000;
+function tandaTanganCocok(req, raw) {
+  const sig = req.headers["x-mireng-signature"];
+  if (sig === undefined) return null; // Mireng lama: pakai secret body
+  const ts = Number(req.headers["x-mireng-timestamp"]);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > MAKS_UMUR_MS) return false;
+  const harap = "sha256=" + createHmac("sha256", SECRET)
+    .update(`${req.headers["x-mireng-timestamp"]}.${raw}`).digest("hex");
+  const a = Buffer.from(String(sig));
+  const b = Buffer.from(harap);
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
@@ -65,7 +85,11 @@ createServer((req, res) => {
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       res.writeHead(400).end(); return;
     }
-    if (!secretCocok(body.secret)) { res.writeHead(401).end(); return; }
+    const tandaTangan = tandaTanganCocok(req, raw);
+    if (tandaTangan === false) { res.writeHead(401).end(); return; }
+    if (tandaTangan === null && !secretCocok(body.secret)) {
+      res.writeHead(401).end(); return;
+    }
 
     // Dedup berdasarkan id antrean Mireng. Payload lama tanpa id (atau
     // id bukan string wajar) tetap diterima seperti sebelumnya.
