@@ -126,6 +126,8 @@ public class PaymentListener extends NotificationListenerService {
                     .put("id", id)
                     .put("title", title)
                     .put("text", text)
+                    .put("attempt", 0)
+                    .put("last_error", "")
                     .put("ts", System.currentTimeMillis()));
             } catch (Exception e) {
                 log(p, "Gagal masuk antrean: " + e.getMessage());
@@ -154,6 +156,15 @@ public class PaymentListener extends NotificationListenerService {
         Health.checkQueueWarning(ctx);
         flush(ctx);
         return id;
+    }
+
+    /** Salinan antrean untuk ditampilkan di UI (tertua dulu). */
+    static JSONArray queueSnapshot(Context ctx) {
+        SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
+        synchronized (LOCK) {
+            try { return new JSONArray(loadQueue(p).toString()); }
+            catch (Exception e) { return new JSONArray(); }
+        }
     }
 
     /** Jumlah item yang masih menunggu di antrean. */
@@ -225,6 +236,7 @@ public class PaymentListener extends NotificationListenerService {
                 if (url.isEmpty() || secret.isEmpty()) {
                     Health.recordWebhookAttempt(ctx, head.optString("id"), 0,
                         "URL/secret belum diisi");
+                    setLastError(p, head, "URL/secret belum diisi");
                     log(p, "URL/secret belum diisi — " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
@@ -236,6 +248,7 @@ public class PaymentListener extends NotificationListenerService {
                 if (!url.toLowerCase(Locale.ROOT).startsWith("https://")) {
                     Health.recordWebhookAttempt(ctx, head.optString("id"), 0,
                         "URL harus https://");
+                    setLastError(p, head, "URL harus https://");
                     log(p, "URL harus https:// (ditolak) — " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
@@ -244,12 +257,18 @@ public class PaymentListener extends NotificationListenerService {
 
                 int code;
                 String attemptError = "";
+                // Nomor attempt dinaikkan dan disimpan SEBELUM POST:
+                // proses mati di tengah kirim tetap terhitung, dan
+                // server melihat attempt yang naik pada event_id yang
+                // sama (sinyal retry, bukan pembayaran baru).
+                bumpAttempt(p, head);
                 long attemptStart = System.currentTimeMillis();
                 try {
                     code = post(url, secret, head);
                 } catch (Exception e) {
                     code = -1;
                     attemptError = String.valueOf(e.getMessage());
+                    setLastError(p, head, "Gagal kirim: " + e.getMessage());
                     log(p, "Gagal kirim " + head.optString("text") + ": " + e.getMessage()
                         + " — tetap di antrean (" + queueSize(ctx) + " menunggu)");
                 }
@@ -268,6 +287,7 @@ public class PaymentListener extends NotificationListenerService {
                 // dibuang permanen: 400/413/422 tidak akan berubah oleh
                 // perbaikan konfigurasi apa pun.
                 if (code == 400 || code == 413 || code == 422) {
+                    setLastError(p, head, "HTTP " + code + " (payload ditolak permanen)");
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code
                         + " (payload ditolak permanen, dibuang dari antrean)");
                     removeFromQueue(p, head.optString("id"));
@@ -285,6 +305,7 @@ public class PaymentListener extends NotificationListenerService {
                 // semuanya dengan id yang sama. Antrean yang macet
                 // terlihat di UI; pembayaran yang terbuang tidak.
                 if (code >= 300 && code < 500 && code != 408 && code != 429) {
+                    setLastError(p, head, "HTTP " + code + " — cek URL/secret");
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code
                         + " — cek URL/secret; " + queueSize(ctx)
                         + " item tetap di antrean");
@@ -296,6 +317,7 @@ public class PaymentListener extends NotificationListenerService {
                 // di item ini — jangan lompat ke item berikutnya (FIFO) —
                 // tunggu backoff, lalu coba lagi item yang sama.
                 if (code > 0) {
+                    setLastError(p, head, "HTTP " + code);
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code
                         + " — tetap di antrean (" + queueSize(ctx) + " menunggu)");
                 }
@@ -357,8 +379,15 @@ public class PaymentListener extends NotificationListenerService {
      * percobaan ulang, jadi batas umur tidak membuang pembayaran sah.
      */
     private static int post(String url, String secret, JSONObject item) throws Exception {
+        // "id" dipertahankan untuk server lama; "event_id" adalah nama
+        // yang sama untuk dedupe, "attempt" naik tiap percobaan kirim
+        // event yang sama. Title/text dikirim apa adanya (raw): parsing
+        // nominal urusan server, event yang tidak terbaca nominalnya
+        // tetap sampai, bukan dibuang di HP.
         JSONObject body = new JSONObject()
             .put("id", item.optString("id"))
+            .put("event_id", item.optString("id"))
+            .put("attempt", item.optInt("attempt", 1))
             .put("ts", item.optLong("ts"))
             .put("title", item.optString("title"))
             .put("text", item.optString("text"))
@@ -397,6 +426,44 @@ public class PaymentListener extends NotificationListenerService {
 
     // --- Antrean persisten: JSON array di SharedPreferences "cfg" ---
     // Semua pemanggil memegang LOCK.
+
+    /** Naikkan attempt item ini di antrean persisten, sebelum POST. */
+    private static void bumpAttempt(SharedPreferences p, JSONObject head) {
+        synchronized (LOCK) {
+            JSONArray q = loadQueue(p);
+            for (int i = 0; i < q.length(); i++) {
+                JSONObject item = q.optJSONObject(i);
+                if (item != null && head.optString("id").equals(item.optString("id"))) {
+                    int attempt = item.optInt("attempt", 0) + 1;
+                    try {
+                        item.put("attempt", attempt);
+                        item.put("last_attempt_ts", System.currentTimeMillis());
+                        head.put("attempt", attempt);
+                    } catch (Exception ignored) {}
+                    saveQueue(p, q);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** Catat penyebab item ini masih menunggu, untuk UI antrean. */
+    private static void setLastError(SharedPreferences p, JSONObject head, String error) {
+        synchronized (LOCK) {
+            JSONArray q = loadQueue(p);
+            for (int i = 0; i < q.length(); i++) {
+                JSONObject item = q.optJSONObject(i);
+                if (item != null && head.optString("id").equals(item.optString("id"))) {
+                    try {
+                        item.put("last_error", error == null ? "" : error);
+                        head.put("last_error", error == null ? "" : error);
+                    } catch (Exception ignored) {}
+                    saveQueue(p, q);
+                    return;
+                }
+            }
+        }
+    }
 
     private static void clearInFlight(JSONObject head) {
         synchronized (LOCK) {
