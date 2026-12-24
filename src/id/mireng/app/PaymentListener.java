@@ -82,13 +82,21 @@ public class PaymentListener extends NotificationListenerService {
         String keyword = p.getString("keyword", DEFAULT_KEYWORD);
         if (keyword != null && !keyword.trim().isEmpty()
                 && !(title + " " + text + " " + bigText).contains(keyword.trim())) return;
+        Health.recordNotificationCaptured(this);
         send(this, title, text);
     }
 
     @Override public void onListenerConnected() {
+        Health.recordListenerConnected(this);
         // Listener baru terhubung (mis. setelah HP restart): kirim
         // antrean yang mungkin tertinggal.
         flush(this);
+    }
+
+    @Override public void onListenerDisconnected() {
+        // Kegagalan diam-diam yang paling berbahaya: catat, coba
+        // sambung ulang otomatis, dan peringatkan lokal bila tetap mati.
+        Health.recordListenerDisconnected(this);
     }
 
     private static String str(CharSequence cs) { return cs == null ? "" : cs.toString(); }
@@ -104,20 +112,24 @@ public class PaymentListener extends NotificationListenerService {
      * Masukkan satu notifikasi ke antrean persisten, lalu flush.
      * Item tersimpan dulu (commit sinkron) sebelum percobaan kirim
      * pertama, jadi proses mati di tengah jalan tidak menghilangkannya.
+     *
+     * Mengembalikan id event (null bila gagal masuk antrean) supaya
+     * tombol tes bisa melacak event-nya sendiri di layar kesehatan.
      */
-    static void send(Context ctx, String title, String text) {
+    static String send(Context ctx, String title, String text) {
         SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
+        String id = UUID.randomUUID().toString();
         synchronized (LOCK) {
             JSONArray q = loadQueue(p);
             try {
                 q.put(new JSONObject()
-                    .put("id", UUID.randomUUID().toString())
+                    .put("id", id)
                     .put("title", title)
                     .put("text", text)
                     .put("ts", System.currentTimeMillis()));
             } catch (Exception e) {
                 log(p, "Gagal masuk antrean: " + e.getMessage());
-                return;
+                return null;
             }
             // Antrean penuh: buang yang tertua supaya yang terbaru
             // (paling mungkin masih relevan) tetap terkirim — tapi
@@ -139,7 +151,9 @@ public class PaymentListener extends NotificationListenerService {
             }
             saveQueue(p, q);
         }
+        Health.checkQueueWarning(ctx);
         flush(ctx);
+        return id;
     }
 
     /** Jumlah item yang masih menunggu di antrean. */
@@ -209,6 +223,8 @@ public class PaymentListener extends NotificationListenerService {
                 // salah BUKAN alasan membuang item.
                 String url = p.getString("url", ""), secret = p.getString("secret", "");
                 if (url.isEmpty() || secret.isEmpty()) {
+                    Health.recordWebhookAttempt(ctx, head.optString("id"), 0,
+                        "URL/secret belum diisi");
                     log(p, "URL/secret belum diisi — " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
@@ -218,6 +234,8 @@ public class PaymentListener extends NotificationListenerService {
                 // usesCleartextTraffic=false di manifest baru berlaku
                 // API 23+, jadi guard ini menutup API 21-22.
                 if (!url.toLowerCase(Locale.ROOT).startsWith("https://")) {
+                    Health.recordWebhookAttempt(ctx, head.optString("id"), 0,
+                        "URL harus https://");
                     log(p, "URL harus https:// (ditolak) — " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
@@ -225,18 +243,23 @@ public class PaymentListener extends NotificationListenerService {
                 }
 
                 int code;
+                String attemptError = "";
                 long attemptStart = System.currentTimeMillis();
                 try {
                     code = post(url, secret, head);
                 } catch (Exception e) {
                     code = -1;
+                    attemptError = String.valueOf(e.getMessage());
                     log(p, "Gagal kirim " + head.optString("text") + ": " + e.getMessage()
                         + " — tetap di antrean (" + queueSize(ctx) + " menunggu)");
                 }
+                Health.recordWebhookAttempt(ctx, head.optString("id"), code, attemptError);
 
                 if (code >= 200 && code < 300) {
+                    Health.recordWebhookSuccess(ctx, head.optString("id"), code);
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code);
                     removeFromQueue(p, head.optString("id"));
+                    Health.checkQueueWarning(ctx);
                     clearInFlight(head);
                     backoff = 0;
                     continue;
