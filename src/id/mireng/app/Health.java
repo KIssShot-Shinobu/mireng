@@ -123,6 +123,9 @@ final class Health {
 
     // --- Pemeriksaan status ---
 
+    /** null = belum diketahui di proses ini. Untuk kartu status UI. */
+    static Boolean listenerConnected() { return listenerConnected; }
+
     static boolean notificationAccessGranted(Context ctx) {
         String enabled = Settings.Secure.getString(
             ctx.getContentResolver(), "enabled_notification_listeners");

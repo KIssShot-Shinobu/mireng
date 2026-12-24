@@ -3,49 +3,196 @@ package id.mireng.app;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
 import android.widget.*;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
+/**
+ * Layar utama Mireng, tampilan "hijau bersih".
+ *
+ * Urutan layar: header hijau, kartu status, kartu checklist, tombol tes
+ * besar, lalu tautan Pengaturan webhook yang membuka-tutup field
+ * URL/secret/package/kata kunci dan tombol-tombol pendukung. Detail
+ * kesehatan, antrean, dan riwayat terakhir tetap ditampilkan di kartu
+ * bawah supaya tidak ada informasi v0.2 yang hilang.
+ *
+ * Status harus jujur: kartu dan checklist hanya hijau bila akses
+ * notifikasi aktif, listener tersambung, jalan di latar diizinkan, dan
+ * webhook sudah terbukti menerima kiriman. Keadaan lain ditampilkan
+ * apa adanya (merah/kuning) beserta penyebabnya.
+ */
 public class MainActivity extends Activity {
+    private static final int GREEN = Color.parseColor("#15803D");
+    private static final int BG = Color.parseColor("#F4F7F4");
+    private static final int INK = Color.parseColor("#1A2E1F");
+    private static final int MUTED = Color.parseColor("#5B6B5E");
+    private static final int RED = Color.parseColor("#B91C1C");
+    private static final int AMBER = Color.parseColor("#B45309");
+
+    private TextView statusIcon;
+    private TextView statusTitle;
+    private TextView statusDetail;
+    private TextView accessValue;
+    private TextView batteryValue;
+    private TextView webhookValue;
     private TextView health;
     private TextView last;
     private TextView queueView;
+    private LinearLayout settings;
+    private TextView settingsToggle;
     private SharedPreferences p;
+
+    private int dp(int value) {
+        return (int) (value * getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable rounded(int color, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radiusDp));
+        return d;
+    }
+
+    private LinearLayout card(LinearLayout root) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(rounded(Color.WHITE, 16));
+        c.setPadding(dp(16), dp(16), dp(16), dp(16));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(16), dp(12), dp(16), 0);
+        root.addView(c, lp);
+        return c;
+    }
+
+    private TextView text(LinearLayout parent, String value, int sizeSp,
+                          int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(value);
+        t.setTextSize(sizeSp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        parent.addView(t);
+        return t;
+    }
+
+    /** Satu baris checklist: label di kiri, nilai berwarna di kanan. */
+    private TextView checkRow(LinearLayout parent, String label,
+                              View.OnClickListener onClick) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+        if (onClick != null) row.setOnClickListener(onClick);
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextSize(15);
+        l.setTextColor(INK);
+        row.addView(l, new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView v = new TextView(this);
+        v.setTextSize(15);
+        v.setTypeface(Typeface.DEFAULT_BOLD);
+        v.setGravity(Gravity.END);
+        row.addView(v);
+        parent.addView(row);
+        return v;
+    }
+
+    private Button button(LinearLayout parent, String label, boolean primary) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(15);
+        if (primary) {
+            b.setBackground(rounded(GREEN, 12));
+            b.setTextColor(Color.WHITE);
+            b.setTypeface(Typeface.DEFAULT_BOLD);
+            b.setPadding(dp(16), dp(14), dp(16), dp(14));
+        } else {
+            b.setBackground(rounded(Color.parseColor("#E7EFE7"), 12));
+            b.setTextColor(INK);
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(8), 0, 0);
+        parent.addView(b, lp);
+        return b;
+    }
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         p = getSharedPreferences("cfg", MODE_PRIVATE);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (20 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad, pad, pad);
+        root.setBackgroundColor(BG);
+        root.setPadding(0, 0, 0, dp(24));
 
-        TextView info = new TextView(this);
-        info.setText("Mireng\nMeneruskan notifikasi pembayaran merchant "
-            + "(bawaan: GoPay Merchant, \"Pembayaran QRIS\") ke webhook milikmu.\n");
-        root.addView(info);
+        // Header hijau.
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.VERTICAL);
+        header.setBackgroundColor(GREEN);
+        header.setPadding(dp(20), dp(24), dp(20), dp(24));
+        text(header, "Mireng", 26, Color.WHITE, true);
+        text(header, "Notifikasi QRIS ke webhook kamu", 14,
+            Color.parseColor("#D9EAD9"), false);
+        root.addView(header);
 
-        health = new TextView(this);
-        root.addView(health);
+        // Kartu status.
+        LinearLayout statusCard = card(root);
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusIcon = new TextView(this);
+        statusIcon.setTextSize(28);
+        statusIcon.setTextColor(GREEN);
+        statusRow.addView(statusIcon);
+        LinearLayout statusTexts = new LinearLayout(this);
+        statusTexts.setOrientation(LinearLayout.VERTICAL);
+        statusTexts.setPadding(dp(12), 0, 0, 0);
+        statusTitle = text(statusTexts, "", 18, INK, true);
+        statusDetail = text(statusTexts, "", 13, MUTED, false);
+        statusRow.addView(statusTexts);
+        statusCard.addView(statusRow);
 
-        EditText url = field(root, "URL webhook (wajib https://)",
+        // Kartu checklist. Baris bisa diketuk untuk membetulkan masalahnya.
+        LinearLayout checkCard = card(root);
+        accessValue = checkRow(checkCard, "Akses notifikasi", v -> openAccess());
+        batteryValue = checkRow(checkCard, "Jalan di latar", v -> openBattery());
+        webhookValue = checkRow(checkCard, "Webhook", v -> setSettingsOpen(true));
+
+        // Field pengaturan dibuat lebih dulu supaya saveConfig bisa
+        // dirujuk tombol tes; tampilannya masuk bagian Pengaturan.
+        LinearLayout settingsHost = new LinearLayout(this);
+        settingsHost.setOrientation(LinearLayout.VERTICAL);
+        EditText url = field(settingsHost, "URL webhook (wajib https://)",
             "https://domainmu.example/webhook", p.getString("url", ""));
         url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
             | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        EditText secret = field(root, "Secret webhook (sama dengan di server)",
+        EditText secret = field(settingsHost, "Secret webhook (sama dengan di server)",
             "Secret webhook", p.getString("secret", ""));
         secret.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
             | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        EditText pkg = field(root, "Package aplikasi merchant", "Package aplikasi merchant",
+        EditText pkg = field(settingsHost, "Package aplikasi merchant", "Package aplikasi merchant",
             p.getString("package", PaymentListener.DEFAULT_PACKAGE));
-        EditText keyword = field(root, "Kata kunci notifikasi (kosongkan = semua)",
+        EditText keyword = field(settingsHost, "Kata kunci notifikasi (kosongkan = semua)",
             "Kata kunci notifikasi",
             p.getString("keyword", PaymentListener.DEFAULT_KEYWORD));
 
@@ -58,62 +205,13 @@ public class MainActivity extends Activity {
                 .putString("secret", secret.getText().toString().trim())
                 .putString("package", pkg.getText().toString().trim())
                 .putString("keyword", keyword.getText().toString().trim()).commit();
-        Button save = new Button(this); save.setText("Simpan");
-        save.setOnClickListener(v -> {
-            saveConfig.run();
-            Toast.makeText(this, "Tersimpan", Toast.LENGTH_SHORT).show();
-        });
-        root.addView(save);
 
-        Button access = new Button(this); access.setText("1. Beri Akses Notifikasi");
-        access.setOnClickListener(v -> {
-            // ACTION_NOTIFICATION_LISTENER_SETTINGS baru ada di API 22.
-            if (Build.VERSION.SDK_INT >= 22) {
-                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
-            } else {
-                Toast.makeText(this, "Di Android ini: Pengaturan > Keamanan > "
-                    + "Akses notifikasi, lalu aktifkan Mireng", Toast.LENGTH_LONG).show();
-                startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
-            }
-        });
-        root.addView(access);
-
-        Button battery = new Button(this); battery.setText("2. Izinkan Jalan di Latar Belakang");
-        battery.setOnClickListener(v -> {
-            // isIgnoringBatteryOptimizations baru ada di API 23; di bawah itu
-            // belum ada optimasi baterai Doze, jadi tidak perlu izin apa pun.
-            if (Build.VERSION.SDK_INT < 23) {
-                Toast.makeText(this, "Tidak perlu di Android ini", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-            if (!pm.isIgnoringBatteryOptimizations(getPackageName())) {
-                startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:" + getPackageName())));
-            } else Toast.makeText(this, "Sudah diizinkan", Toast.LENGTH_SHORT).show();
-        });
-        root.addView(battery);
-
-        Button rebind = new Button(this);
-        rebind.setText("Sambung Ulang Listener (kalau terputus)");
-        rebind.setOnClickListener(v -> {
-            if (!Health.notificationAccessGranted(this)) {
-                Toast.makeText(this, "Beri akses notifikasi dulu (tombol 1)",
-                    Toast.LENGTH_LONG).show();
-            } else if (Health.requestRebind(this)) {
-                Toast.makeText(this, "Menyambung ulang listener…",
-                    Toast.LENGTH_SHORT).show();
-            } else {
-                Toast.makeText(this, "Android ini tidak mendukung sambung ulang "
-                    + "otomatis: toggle akses notifikasi Mireng off-on di Pengaturan",
-                    Toast.LENGTH_LONG).show();
-            }
-            for (long d : new long[]{2000, 5000, 10000})
-                health.postDelayed(this::refreshLast, d);
-        });
-        root.addView(rebind);
-
-        Button test = new Button(this); test.setText("3. Kirim Tes ke Webhook");
+        // Tombol tes besar.
+        LinearLayout actionHost = new LinearLayout(this);
+        actionHost.setOrientation(LinearLayout.VERTICAL);
+        actionHost.setPadding(dp(16), dp(4), dp(16), 0);
+        root.addView(actionHost);
+        Button test = button(actionHost, "Kirim Tes ke Webhook", true);
         test.setOnClickListener(v -> {
             saveConfig.run(); // tes selalu memakai isi field saat ini
             // Nominal tes sengaja jauh di luar rentang order wajar dan
@@ -132,9 +230,46 @@ public class MainActivity extends Activity {
             for (long d = 2000; d <= 60000; d += 2000)
                 last.postDelayed(this::refreshLast, d);
         });
-        root.addView(test);
 
-        Button resend = new Button(this); resend.setText("Kirim Ulang Antrean");
+        // Tautan Pengaturan webhook (buka-tutup).
+        settingsToggle = new TextView(this);
+        settingsToggle.setTextSize(15);
+        settingsToggle.setTextColor(GREEN);
+        settingsToggle.setGravity(Gravity.CENTER);
+        settingsToggle.setPadding(dp(16), dp(16), dp(16), dp(4));
+        settingsToggle.setOnClickListener(v ->
+            setSettingsOpen(settings.getVisibility() != View.VISIBLE));
+        root.addView(settingsToggle);
+
+        settings = card(root);
+        settings.addView(settingsHost);
+        Button save = button(settings, "Simpan", false);
+        save.setOnClickListener(v -> {
+            saveConfig.run();
+            Toast.makeText(this, "Tersimpan", Toast.LENGTH_SHORT).show();
+            refreshLast();
+        });
+        Button access = button(settings, "1. Beri Akses Notifikasi", false);
+        access.setOnClickListener(v -> openAccess());
+        Button battery = button(settings, "2. Izinkan Jalan di Latar Belakang", false);
+        battery.setOnClickListener(v -> openBattery());
+        Button rebind = button(settings, "Sambung Ulang Listener (kalau terputus)", false);
+        rebind.setOnClickListener(v -> {
+            if (!Health.notificationAccessGranted(this)) {
+                Toast.makeText(this, "Beri akses notifikasi dulu (tombol 1)",
+                    Toast.LENGTH_LONG).show();
+            } else if (Health.requestRebind(this)) {
+                Toast.makeText(this, "Menyambung ulang listener…",
+                    Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Android ini tidak mendukung sambung ulang "
+                    + "otomatis: toggle akses notifikasi Mireng off-on di Pengaturan",
+                    Toast.LENGTH_LONG).show();
+            }
+            for (long d : new long[]{2000, 5000, 10000})
+                health.postDelayed(this::refreshLast, d);
+        });
+        Button resend = button(settings, "Kirim Ulang Antrean", false);
         resend.setOnClickListener(v -> {
             saveConfig.run();
             if (PaymentListener.queueSize(this) == 0) {
@@ -146,23 +281,64 @@ public class MainActivity extends Activity {
             for (long d : new long[]{3000, 8000, 15000})
                 last.postDelayed(this::refreshLast, d);
         });
-        root.addView(resend);
+        // Pengaturan terbuka bila webhook belum diatur, tertutup bila sudah.
+        boolean configured = !p.getString("url", "").isEmpty()
+            && !p.getString("secret", "").isEmpty();
+        setSettingsOpen(!configured);
 
-        queueView = new TextView(this);
-        root.addView(queueView);
+        // Kartu detail: kesehatan, antrean, riwayat terakhir (v0.2).
+        LinearLayout detailCard = card(root);
+        text(detailCard, "Detail", 15, INK, true);
+        health = text(detailCard, "", 13, MUTED, false);
+        queueView = text(detailCard, "", 13, MUTED, false);
+        last = text(detailCard, "", 13, MUTED, false);
 
-        last = new TextView(this);
-        root.addView(last);
         setContentView(new ScrollView(this) {{ addView(root); }});
+    }
+
+    private void setSettingsOpen(boolean open) {
+        if (settings == null) return;
+        settings.setVisibility(open ? View.VISIBLE : View.GONE);
+        settingsToggle.setText(open ? "Pengaturan webhook ▴" : "Pengaturan webhook ▾");
+    }
+
+    private void openAccess() {
+        // ACTION_NOTIFICATION_LISTENER_SETTINGS baru ada di API 22.
+        if (Build.VERSION.SDK_INT >= 22) {
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+        } else {
+            Toast.makeText(this, "Di Android ini: Pengaturan > Keamanan > "
+                + "Akses notifikasi, lalu aktifkan Mireng", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
+        }
+    }
+
+    private void openBattery() {
+        // isIgnoringBatteryOptimizations baru ada di API 23; di bawah itu
+        // belum ada optimasi baterai Doze, jadi tidak perlu izin apa pun.
+        if (Build.VERSION.SDK_INT < 23) {
+            Toast.makeText(this, "Tidak perlu di Android ini", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        if (!pm.isIgnoringBatteryOptimizations(getPackageName())) {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + getPackageName())));
+        } else Toast.makeText(this, "Sudah diizinkan", Toast.LENGTH_SHORT).show();
     }
 
     private EditText field(LinearLayout root, String label, String hint, String value) {
         TextView l = new TextView(this);
         l.setText(label);
+        l.setTextSize(13);
+        l.setTextColor(MUTED);
+        l.setPadding(0, dp(10), 0, dp(2));
         root.addView(l);
         EditText e = new EditText(this);
         e.setHint(hint);
         e.setText(value);
+        e.setTextSize(15);
+        e.setTextColor(INK);
         e.setSingleLine(true);
         // Matikan autocorrect/autocapitalize: keyboard tidak boleh mengubah
         // URL, secret, atau package diam-diam.
@@ -171,7 +347,68 @@ public class MainActivity extends Activity {
         return e;
     }
 
+    private String fmt(long ts) {
+        if (ts <= 0) return "belum pernah";
+        return new SimpleDateFormat("dd MMM HH:mm:ss", Locale.getDefault())
+            .format(new Date(ts));
+    }
+
+    private void setValue(TextView v, String value, int color) {
+        if (v == null) return;
+        v.setText(value);
+        v.setTextColor(color);
+    }
+
+    private void refreshStatus() {
+        boolean access = Health.notificationAccessGranted(this);
+        Boolean listener = Health.listenerConnected();
+        boolean battery = Health.batteryExempt(this);
+        String url = p.getString("url", "");
+        boolean configured = url.toLowerCase(Locale.ROOT).startsWith("https://")
+            && !p.getString("secret", "").isEmpty();
+        long successTs = p.getLong("health_last_success_ts", 0);
+        long attemptTs = p.getLong("health_last_attempt_ts", 0);
+        int attemptCode = p.getInt("health_last_attempt_code", 0);
+        String attemptError = p.getString("health_last_attempt_error", "");
+        int queue = PaymentListener.queueSize(this);
+
+        setValue(accessValue, access ? "Aktif" : "Belum aktif",
+            access ? GREEN : RED);
+        setValue(batteryValue, battery ? "Diizinkan" : "Belum diizinkan",
+            battery ? GREEN : RED);
+        boolean webhookOk = configured && successTs > 0 && successTs >= attemptTs;
+        if (!configured) setValue(webhookValue, "Belum diatur", RED);
+        else if (webhookOk) setValue(webhookValue, "Terhubung", GREEN);
+        else if (attemptTs > successTs && (attemptCode > 0
+                || (attemptError != null && !attemptError.isEmpty())))
+            setValue(webhookValue, "Bermasalah", RED);
+        else setValue(webhookValue, "Belum dites", AMBER);
+
+        boolean ready = access && Boolean.TRUE.equals(listener)
+            && battery && webhookOk && queue == 0;
+        if (statusIcon == null) return;
+        if (ready) {
+            statusIcon.setText("✓");
+            statusIcon.setTextColor(GREEN);
+            statusTitle.setText("Siap menerima");
+        } else {
+            statusIcon.setText("!");
+            statusIcon.setTextColor(AMBER);
+            statusTitle.setText("Perlu perhatian");
+        }
+        String listenerText = !access
+            ? "Listener mati: akses notifikasi belum diberikan"
+            : Boolean.TRUE.equals(listener) ? "Listener tersambung"
+            : Boolean.FALSE.equals(listener)
+                ? "Listener terputus, sambung ulang dicoba otomatis"
+                : "Listener belum diketahui di proses ini";
+        statusDetail.setText(listenerText
+            + "\nPembayaran terakhir terkirim: " + fmt(successTs)
+            + (queue > 0 ? "\nAntrean belum terkirim: " + queue : ""));
+    }
+
     private void refreshLast() {
+        refreshStatus();
         if (health != null) health.setText(Health.summary(this)
             + Health.testSummary(this) + "\n");
         if (last != null) last.setText("\nTerakhir: " + p.getString("last", "-"));
