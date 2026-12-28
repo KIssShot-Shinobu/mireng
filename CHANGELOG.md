@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.0 — belum rilis
+
+- Layar kesehatan: status listener/antrean/webhook, peringatan lokal,
+  tes tiga tahap terikat event tes sendiri. Tes membuktikan antrean +
+  webhook + server, bukan akses notifikasi/package/kata kunci.
+- HMAC-SHA256 wajib (`X-Mireng-Timestamp`/`X-Mireng-Signature`).
+  **Breaking:** secret tidak lagi dikirim di body dan contoh server
+  tidak lagi menerima fallback secret body. Server lama yang hanya
+  memeriksa secret body harus pindah ke HMAC sebelum APK ini dipasang.
+- Dedupe notifikasi yang sama (key+postTime+isi, ringkasan grup
+  diabaikan), kata kunci tidak peka huruf besar/kecil dan membaca
+  sub-text/text-lines/MessagingStyle. Kata kunci kosong hanya jalan
+  sesudah konfirmasi eksplisit.
+- Retry terjadwal (alarm 15 menit + setelah restart) sesudah backoff
+  habis; URL webhook tidak valid ditolak sebagai konfigurasi salah.
+- Antrean maks 500; item tes maks 3 dan tidak menggeser pembayaran
+  asli; kegagalan simpan antrean/konfigurasi terlihat di UI.
+- Secret/antrean/log terenkripsi Android Keystore (API 23+), layar
+  utama FLAG_SECURE, izin notifikasi Android 13+ diminta runtime.
+- versionCode 3. Artifact CI debug-signed bukan rilis; rilis wajib
+  keystore sendiri (lihat README/SECURITY).
+
 ## 1.1.0 — 2026-12-14
 
 - Antrean persisten: notifikasi yang cocok disimpan di HP sebelum

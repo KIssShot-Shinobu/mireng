@@ -52,7 +52,7 @@ echo "==> aapt2 compile res"
 echo "==> aapt2 link"
 "$BT/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml build/res.zip \
   --min-sdk-version 21 --target-sdk-version 25 \
-  --version-code 2 --version-name 1.1.0 \
+  --version-code 3 --version-name 0.2.0 \
   -o build/unsigned.apk
 
 echo "==> masukkan classes.dex"
@@ -85,4 +85,6 @@ else
 fi
 
 "$BT/apksigner" verify build/mireng.apk
+sha256sum build/mireng.apk > build/mireng.apk.sha256 2>/dev/null || shasum -a 256 build/mireng.apk > build/mireng.apk.sha256
 echo "Selesai: build/mireng.apk ($(du -h build/mireng.apk | cut -f1))"
+cat build/mireng.apk.sha256

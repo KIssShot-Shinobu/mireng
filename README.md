@@ -25,8 +25,8 @@ sequenceDiagram
     participant Server as Server kamu
     Pembeli->>Merchant: Bayar QRIS (mis. Rp1.037)
     Merchant->>Mireng: Notifikasi "Pembayaran QRIS statis diterima / Rp 1.037 di Toko Contoh."
-    Mireng->>Server: POST {id, ts, title, text, secret}
-    Server->>Server: Cek secret, baca nominal, cocokkan order pending Rp1.037
+    Mireng->>Server: POST {id, ts, title, text} + header HMAC
+    Server->>Server: Verifikasi HMAC, baca nominal, cocokkan order pending Rp1.037
     Server-->>Mireng: HTTP 200 (order ditandai lunas)
 ```
 
@@ -204,17 +204,16 @@ Mireng mengirim `POST` dengan `Content-Type: application/json`:
   "id": "3f6b2c1e-0000-4000-8000-000000000000",
   "ts": 1765680000000,
   "title": "Pembayaran QRIS statis diterima",
-  "text": "Rp 1.037 di Toko Contoh.",
-  "secret": "secret-acak-panjang-milikmu"
+  "text": "Rp 1.037 di Toko Contoh."
 }
 ```
 
-`id` adalah UUID per notifikasi (sama pada setiap pengiriman ulang
-item yang sama) dan `ts` waktu notifikasi masuk antrean Mireng
-(epoch milidetik). Keduanya field tambahan — server lama yang hanya
-membaca `{title, text, secret}` tetap jalan.
+`id`/`event_id` adalah UUID per notifikasi (sama pada setiap
+pengiriman ulang item yang sama), `attempt` naik tiap percobaan, dan
+`ts` waktu notifikasi masuk antrean Mireng (epoch milidetik).
+Secret tidak ada di body sejak 0.2.0.
 
-Request yang sama juga membawa tanda tangan HMAC-SHA256 di header:
+Request membawa tanda tangan HMAC-SHA256 wajib di header:
 
 - `X-Mireng-Timestamp` — epoch milidetik saat percobaan kirim ini
   (bukan `ts` notifikasi; item yang menunggu lama di antrean tetap
@@ -222,25 +221,24 @@ Request yang sama juga membawa tanda tangan HMAC-SHA256 di header:
 - `X-Mireng-Signature` — `sha256=` diikuti hex
   `HMAC-SHA256(secret, timestamp + "." + body mentah)`.
 
-Server yang sudah mendukung HMAC wajib memverifikasi tanda tangan itu
-secara constant-time dan menolak timestamp yang lebih tua dari
-5 menit, supaya request lama tidak bisa di-replay. Field `secret` di
-body dipertahankan selama masa transisi untuk server lama; setelah
-semua penerima memverifikasi HMAC, field itu akan dihapus. Contoh
-penerima di `examples/server.mjs` sudah memverifikasi HMAC bila
-header-nya ada.
+Server wajib memverifikasi tanda tangan itu secara constant-time dan
+menolak timestamp yang lebih tua dari 5 menit, supaya request lama
+tidak bisa di-replay. **Breaking change 0.2.0:** field `secret` di
+body dihapus dan tidak ada fallback; server lama yang hanya memeriksa
+secret body harus pindah ke HMAC sebelum APK 0.2.0 dipasang. Contoh
+penerima di `examples/server.mjs` mewajibkan HMAC.
 
 - Balas **HTTP 2xx** bila diterima; hanya setelah itu item dihapus
   dari antrean persisten Mireng. Kegagalan sementara (error jaringan,
   HTTP 5xx, 408, 429) membuat item **tetap di antrean** dan dikirim
   ulang dengan backoff 30 detik, 2, 5, 15, lalu 30 menit dalam satu
   proses, dan lagi pada pemicu berikutnya (notifikasi baru, listener
-  terhubung lagi, aplikasi dibuka, tombol tes). Antrean urut FIFO:
+  terhubung lagi, aplikasi dibuka, tombol tes, alarm terjadwal
+  15 menit, sesudah HP restart). Antrean urut FIFO:
   item yang gagal sementara memblokir item di belakangnya supaya
-  urutan pembayaran tidak tertukar. Maksimal 100 item; bila penuh,
-  item tertua yang tidak sedang dikirim dibuang (item yang sedang
-  dalam proses kirim dilindungi, jadi yang terbuang bisa jadi item
-  tertua kedua). Notifikasi baru yang masuk saat server mati juga
+  urutan pembayaran tidak tertukar. Maksimal 500 item; item tes maksimal 3 dan tidak menggeser
+  pembayaran asli. Bila penuh, item tes tertua dibuang dulu;
+  pembayaran asli yang terbuang dicatat dan diperingatkan. Notifikasi baru yang masuk saat server mati juga
   membangunkan pengiriman ulang lebih awal dari jadwal backoff
   (dengan jeda minimum 10 detik antarpercobaan), jadi selama
   notifikasi terus berdatangan, item terdepan bisa dicoba lagi

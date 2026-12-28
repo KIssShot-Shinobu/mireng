@@ -96,7 +96,13 @@ final class Health {
     }
 
     static void recordWebhookAttempt(Context ctx, String eventId, int code, String error) {
-        prefs(ctx).edit()
+        SharedPreferences p = prefs(ctx);
+        if (eventId != null && eventId.equals(p.getString("health_test_id", ""))) {
+            p.edit().putInt("health_test_attempt_code", code)
+                .putString("health_test_attempt_error", error == null ? "" : error)
+                .apply();
+        }
+        p.edit()
             .putLong("health_last_attempt_ts", System.currentTimeMillis())
             .putString("health_last_attempt_id", eventId == null ? "" : eventId)
             .putInt("health_last_attempt_code", code)
@@ -105,7 +111,11 @@ final class Health {
     }
 
     static void recordWebhookSuccess(Context ctx, String eventId, int code) {
-        prefs(ctx).edit()
+        SharedPreferences p = prefs(ctx);
+        if (eventId != null && eventId.equals(p.getString("health_test_id", ""))) {
+            p.edit().putInt("health_test_success_code", code).apply();
+        }
+        p.edit()
             .putLong("health_last_success_ts", System.currentTimeMillis())
             .putString("health_last_success_id", eventId == null ? "" : eventId)
             .putInt("health_last_success_code", code)
@@ -113,11 +123,41 @@ final class Health {
         checkQueueWarning(ctx);
     }
 
+    static void recordNotificationSkipped(Context ctx) {
+        prefs(ctx).edit()
+            .putLong("health_last_skipped_ts", System.currentTimeMillis())
+            .apply();
+    }
+
+    static void recordWebhookDropped(Context ctx, String eventId, int code) {
+        SharedPreferences p = prefs(ctx);
+        SharedPreferences.Editor e = p.edit()
+            .putLong("health_last_dropped_ts", System.currentTimeMillis())
+            .putString("health_last_dropped_id", eventId == null ? "" : eventId)
+            .putInt("health_last_dropped_code", code);
+        if (eventId != null && eventId.equals(p.getString("health_test_id", ""))) {
+            e.putInt("health_test_dropped_code", code);
+        }
+        e.apply();
+    }
+
+    static void warnQueueDropped(Context ctx, int totalDropped) {
+        warn(ctx, "queue_dropped",
+            "Antrean Mireng penuh: pembayaran dibuang",
+            "Antrean penuh dan item pembayaran tertua dibuang (total "
+                + totalDropped + "). Ketuk untuk membuka Mireng dan "
+                + "periksa webhook/antrean.");
+    }
+
     /** Mulai pelacakan tes ujung-ke-ujung untuk satu event tes. */
     static void beginTest(Context ctx, String eventId) {
         prefs(ctx).edit()
             .putString("health_test_id", eventId == null ? "" : eventId)
             .putLong("health_test_started_ts", System.currentTimeMillis())
+            .remove("health_test_attempt_code")
+            .remove("health_test_attempt_error")
+            .remove("health_test_success_code")
+            .remove("health_test_dropped_code")
             .apply();
     }
 
@@ -144,20 +184,15 @@ final class Health {
 
     /** Umur antrean: waktu item tertua masuk, 0 bila antrean kosong. */
     static long oldestQueueTs(Context ctx) {
-        String raw = prefs(ctx).getString("queue", "[]");
-        try {
-            JSONArray q = new JSONArray(raw == null ? "[]" : raw);
-            long oldest = 0;
-            for (int i = 0; i < q.length(); i++) {
-                JSONObject item = q.optJSONObject(i);
-                if (item == null) continue;
-                long ts = item.optLong("ts", 0);
-                if (ts > 0 && (oldest == 0 || ts < oldest)) oldest = ts;
-            }
-            return oldest;
-        } catch (Exception e) {
-            return 0; // antrean rusak ditangani bagian antrean, bukan di sini
+        JSONArray q = PaymentListener.queueSnapshot(ctx);
+        long oldest = 0;
+        for (int i = 0; i < q.length(); i++) {
+            JSONObject item = q.optJSONObject(i);
+            if (item == null) continue;
+            long ts = item.optLong("ts", 0);
+            if (ts > 0 && (oldest == 0 || ts < oldest)) oldest = ts;
         }
+        return oldest;
     }
 
     // --- Sambung ulang listener ---
@@ -238,22 +273,39 @@ final class Health {
                 count + " pembayaran belum terkirim ke webhook"
                     + (oldest == 0 ? "." : ", yang tertua sejak " + fmt(oldest) + ".")
                     + " Ketuk untuk membuka Mireng.");
-        } else if (count == 0) {
+        } else if (count == 0
+                && "queue".equals(prefs(ctx).getString("health_last_warning_kind", ""))) {
+            // Hanya peringatan antrean yang dibersihkan antrean kosong;
+            // peringatan listener/access yang masih berlaku jangan ikut hilang.
             clearWarning(ctx);
         }
+    }
+
+    static boolean notificationsEnabled(Context ctx) {
+        NotificationManager nm =
+            (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return false;
+        if (Build.VERSION.SDK_INT >= 24 && !nm.areNotificationsEnabled()) return false;
+        if (Build.VERSION.SDK_INT >= 33) {
+            return ctx.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
     }
 
     private static void warn(Context ctx, String kind, String title, String text) {
         SharedPreferences p = prefs(ctx);
         long now = System.currentTimeMillis();
-        boolean sameKind = kind.equals(p.getString("health_last_warning_kind", ""));
-        long lastWarn = p.getLong("health_last_warning_ts", 0);
-        if (sameKind && now - lastWarn < WARN_THROTTLE_MS) return;
-        p.edit()
-            .putString("health_last_warning_kind", kind)
-            .putLong("health_last_warning_ts", now)
-            .apply();
-
+        // Throttle per jenis peringatan: peringatan antrean tidak boleh
+        // menelan peringatan listener (dan sebaliknya).
+        long lastWarn = p.getLong("health_warn_ts_" + kind, 0);
+        if (now - lastWarn < WARN_THROTTLE_MS) return;
+        if (!notificationsEnabled(ctx)) {
+            // Tidak bisa tampil: jangan catat throttle, supaya begitu
+            // izin diberikan peringatan langsung bisa muncul. Status
+            // izin terlihat di layar kesehatan.
+            return;
+        }
         NotificationManager nm =
             (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
@@ -277,9 +329,12 @@ final class Health {
             .setAutoCancel(true);
         try {
             nm.notify(WARN_NOTIFICATION_ID, b.build());
+            p.edit()
+                .putString("health_last_warning_kind", kind)
+                .putLong("health_warn_ts_" + kind, now)
+                .apply();
         } catch (SecurityException e) {
-            // Izin notifikasi dicabut pengguna: peringatan lokal memang
-            // tidak bisa tampil; status tetap terlihat di layar utama.
+            // Izin dicabut di tengah jalan: jangan throttle.
         }
     }
 
@@ -322,6 +377,16 @@ final class Health {
             .append(" Pengecualian baterai: ")
             .append(batteryExempt(ctx) ? "diizinkan jalan di latar belakang"
                                          : "BELUM diizinkan").append('\n');
+        String url = p.getString("url", "");
+        String secret = Crypto.decrypt(p.getString("secret", ""));
+        boolean configOk = PaymentListener.isValidHttpsUrl(url == null ? "" : url)
+            && secret != null && !secret.isEmpty();
+        sb.append(mark(configOk)).append(" Konfigurasi webhook: ")
+            .append(configOk ? "URL https + secret terisi"
+                             : "BELUM beres (URL https/secret)").append('\n');
+        sb.append(mark(notificationsEnabled(ctx)))
+            .append(" Izin notifikasi Mireng (peringatan): ")
+            .append(notificationsEnabled(ctx) ? "aktif" : "BELUM aktif").append('\n');
         sb.append("Notifikasi pembayaran terakhir tertangkap: ")
             .append(fmt(p.getLong("health_last_notification_ts", 0))).append('\n');
         sb.append("Webhook terakhir sukses: ")
@@ -329,6 +394,12 @@ final class Health {
         int successCode = p.getInt("health_last_success_code", 0);
         if (successCode > 0) sb.append(" (HTTP ").append(successCode).append(')');
         sb.append('\n');
+        long skipped = p.getLong("health_last_skipped_ts", 0);
+        if (skipped > 0) sb.append("Notifikasi package terakhir tidak cocok kata kunci: ")
+            .append(fmt(skipped)).append('\n');
+        int dropped = p.getInt("queue_dropped_count", 0);
+        if (dropped > 0) sb.append("✗ Item pembayaran pernah dibuang antrean penuh: ")
+            .append(dropped).append('\n');
         sb.append("Antrean belum terkirim: ").append(queue);
         if (queue > 0 && oldest > 0) sb.append(" (tertua sejak ").append(fmt(oldest)).append(')');
         return sb.toString();
@@ -346,24 +417,30 @@ final class Health {
         String testId = p.getString("health_test_id", "");
         if (testId == null || testId.isEmpty()) return "";
         long started = p.getLong("health_test_started_ts", 0);
-        String attemptId = p.getString("health_last_attempt_id", "");
-        String successId = p.getString("health_last_success_id", "");
-        int attemptCode = p.getInt("health_last_attempt_code", 0);
-        String attemptError = p.getString("health_last_attempt_error", "");
+        // Status tes terikat ID tes ini sendiri, bukan attempt/sukses
+        // global terakhir (pembayaran lain tidak menggeser status tes).
+        int attemptCode = p.getInt("health_test_attempt_code", Integer.MIN_VALUE);
+        String attemptError = p.getString("health_test_attempt_error", "");
+        int successCode = p.getInt("health_test_success_code", 0);
+        int droppedCode = p.getInt("health_test_dropped_code", 0);
 
         StringBuilder sb = new StringBuilder("\nTes terakhir (")
             .append(fmt(started)).append("):\n");
         sb.append("✓ 1. Event tes masuk antrean\n");
-        if (testId.equals(successId)) {
+        if (successCode > 0) {
             sb.append("✓ 2. Webhook terkirim\n");
             sb.append("✓ 3. Server membalas sukses (HTTP ")
-                .append(p.getInt("health_last_success_code", 0)).append(')');
-        } else if (testId.equals(attemptId) && attemptCode == 0) {
+                .append(successCode).append(')');
+        } else if (droppedCode > 0) {
+            sb.append("✓ 2. Webhook terkirim (HTTP ").append(droppedCode).append(')');
+            sb.append("\n✗ 3. Server menolak permanen (HTTP ").append(droppedCode)
+                .append("), event tes dibuang dari antrean, tidak dicoba lagi");
+        } else if (attemptCode == 0) {
             sb.append("✗ 2. Webhook belum terkirim: ")
                 .append(attemptError == null || attemptError.isEmpty()
                     ? "konfigurasi belum beres" : attemptError)
                 .append("\n… 3. Server membalas sukses: menunggu");
-        } else if (testId.equals(attemptId)) {
+        } else if (attemptCode != Integer.MIN_VALUE) {
             sb.append("✓ 2. Webhook terkirim");
             if (attemptCode > 0) sb.append(" (HTTP ").append(attemptCode).append(')');
             else if (attemptError != null && !attemptError.isEmpty())
@@ -375,6 +452,9 @@ final class Health {
                 .append(PaymentListener.queueSize(ctx)).append(" menunggu)\n");
             sb.append("… 3. Server membalas sukses: menunggu");
         }
+        sb.append("\nCatatan: tes ini membuktikan antrean + webhook + server, "
+            + "BUKAN akses notifikasi/package/kata kunci. Itu terbukti dari "
+            + "notifikasi pembayaran asli yang tertangkap (lihat di atas).");
         return sb.toString();
     }
 }

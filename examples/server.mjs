@@ -2,7 +2,8 @@
 //
 //   WEBHOOK_SECRET=secret-acak-panjang node examples/server.mjs
 //
-// Mireng mengirim POST JSON: { id, event_id, attempt, ts, title, text, secret }
+// Mireng mengirim POST JSON: { id, event_id, attempt, ts, title, text }
+// Secret TIDAK ada di body (sejak 0.2.0); keaslian hanya header HMAC.
 // Contoh text: "Rp 1.037 di Toko Contoh."
 // "id" adalah UUID per notifikasi dan "ts" waktu notifikasi masuk
 // antrean Mireng (epoch ms). Keduanya tambahan: payload lama tanpa
@@ -40,23 +41,16 @@ const PORT = Number(process.env.PORT || 8787);
 const idSudahDiproses = new Set();
 const MAKS_ID_INGAT = 10000;
 
-function secretCocok(dikirim) {
-  const a = Buffer.from(String(dikirim ?? ""));
-  const b = Buffer.from(SECRET);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
-
-// Tanda tangan HMAC Mireng: header X-Mireng-Timestamp (epoch ms saat
-// percobaan kirim) dan X-Mireng-Signature: sha256=<hex
-// HMAC-SHA256(secret, timestamp + "." + body mentah)>. Bila header
-// tanda tangan ada, verifikasi itu yang menentukan (secret di body
-// diabaikan); timestamp lebih tua dari 5 menit ditolak supaya
-// request lama tidak bisa di-replay. Tanpa header (Mireng lama),
-// contoh ini jatuh ke pemeriksaan secret di body seperti sebelumnya.
+// Tanda tangan HMAC Mireng WAJIB: header X-Mireng-Timestamp (epoch ms
+// saat percobaan kirim) dan X-Mireng-Signature: sha256=<hex
+// HMAC-SHA256(secret, timestamp + "." + body mentah)>. Timestamp lebih
+// tua dari 5 menit ditolak supaya request lama tidak bisa di-replay.
+// Tanpa header tanda tangan = ditolak 401, tidak ada fallback secret
+// di body (dihapus di 0.2.0; server lama harus pindah ke HMAC dulu).
 const MAKS_UMUR_MS = 5 * 60 * 1000;
 function tandaTanganCocok(req, raw) {
   const sig = req.headers["x-mireng-signature"];
-  if (sig === undefined) return null; // Mireng lama: pakai secret body
+  if (sig === undefined) return false; // HMAC wajib, tanpa fallback
   const ts = Number(req.headers["x-mireng-timestamp"]);
   if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > MAKS_UMUR_MS) return false;
   const harap = "sha256=" + createHmac("sha256", SECRET)
@@ -85,11 +79,7 @@ createServer((req, res) => {
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       res.writeHead(400).end(); return;
     }
-    const tandaTangan = tandaTanganCocok(req, raw);
-    if (tandaTangan === false) { res.writeHead(401).end(); return; }
-    if (tandaTangan === null && !secretCocok(body.secret)) {
-      res.writeHead(401).end(); return;
-    }
+    if (!tandaTanganCocok(req, raw)) { res.writeHead(401).end(); return; }
 
     // Dedup berdasarkan id antrean Mireng. Payload lama tanpa id (atau
     // id bukan string wajar) tetap diterima seperti sebelumnya.

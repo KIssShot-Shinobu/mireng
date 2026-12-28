@@ -19,3 +19,13 @@
   bila tersedia, supaya celahnya tidak terbuka sebelum diperbaiki.
   Issue publik hanya untuk hal yang tidak sensitif, dan jangan pernah
   menyertakan secret/data pribadi di mana pun.
+
+- Sejak 0.2.0 secret tidak dikirim di body; server wajib memverifikasi
+  header HMAC `X-Mireng-Signature` (constant-time, timestamp maks
+  5 menit). Tidak ada fallback secret body.
+- Secret, antrean, dan log di HP terenkripsi Android Keystore
+  (AES-GCM, API 23+). Di API 21-22 tersimpan MODE_PRIVATE tanpa
+  enkripsi. Root/akses fisik tetap risiko.
+- Rilis APK wajib ditandatangani keystore rilis sendiri yang sama
+  untuk semua update; artifact CI debug-signed bukan rilis dan tidak
+  bisa update di atas instalasi lain. Jangan commit keystore/password.

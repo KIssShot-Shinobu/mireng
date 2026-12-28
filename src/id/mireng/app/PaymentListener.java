@@ -1,6 +1,11 @@
 package id.mireng.app;
 
+import android.app.AlarmManager;
 import android.app.Notification;
+import android.app.PendingIntent;
+import android.content.Intent;
+import android.os.Build;
+import android.os.Parcelable;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Bundle;
@@ -42,7 +47,11 @@ public class PaymentListener extends NotificationListenerService {
     static final String DEFAULT_KEYWORD = "Pembayaran QRIS";
 
     private static final String QUEUE_KEY = "queue";
-    private static final int MAX_QUEUE = 100;
+    private static final int MAX_QUEUE = 500;
+    private static final int MAX_TEST_ITEMS = 3;
+    private static final String SEEN_KEY = "seen_notifications";
+    private static final int MAX_SEEN = 200;
+    private static final long RETRY_ALARM_MS = 15L * 60_000L;
     // Jeda antar-percobaan ulang dalam satu proses flush. Setelah jeda
     // terakhir habis, flush berhenti; item tetap di antrean dan dicoba
     // lagi pada flush berikutnya (notifikasi baru, listener terhubung,
@@ -67,23 +76,94 @@ public class PaymentListener extends NotificationListenerService {
         String pkg = p.getString("package", DEFAULT_PACKAGE);
         if (pkg == null || pkg.trim().isEmpty()) pkg = DEFAULT_PACKAGE;
         if (!pkg.trim().equals(sbn.getPackageName())) return;
+        // Ringkasan grup bukan pembayaran itu sendiri; isinya duplikat
+        // notifikasi anak yang juga datang terpisah.
+        Notification notif = sbn.getNotification();
+        if (notif != null && (notif.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
 
-        Bundle ex = sbn.getNotification() == null ? null : sbn.getNotification().extras;
+        Bundle ex = notif == null ? null : notif.extras;
         if (ex == null) return;
         String title = str(ex.getCharSequence(Notification.EXTRA_TITLE, ""));
         String text = str(ex.getCharSequence(Notification.EXTRA_TEXT, ""));
         String bigText = str(ex.getCharSequence(Notification.EXTRA_BIG_TEXT, ""));
+        String subText = str(ex.getCharSequence(Notification.EXTRA_SUB_TEXT, ""));
+        StringBuilder extra = new StringBuilder(subText);
+        CharSequence[] lines = ex.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+        if (lines != null) for (CharSequence line : lines) extra.append(' ').append(str(line));
+        // MessagingStyle: pesan-pesan di EXTRA_MESSAGES (Bundle per pesan).
+        Parcelable[] messages = ex.getParcelableArray(Notification.EXTRA_MESSAGES);
+        if (messages != null) {
+            for (Parcelable parcel : messages) {
+                if (parcel instanceof Bundle) {
+                    extra.append(' ').append(str(((Bundle) parcel)
+                        .getCharSequence(Notification.EXTRA_TEXT, "")));
+                }
+            }
+        }
+        String extraText = extra.toString().trim();
         // Teks ringkas kadang tidak memuat nominal, atau nominalnya
         // terpotong; kalau teks panjangnya memuat nominal "Rp ..." yang
         // lebih lengkap (digit lebih banyak), kirim yang panjang.
         if (nominalDigits(bigText) > nominalDigits(text)) text = bigText;
         else if (text.isEmpty()) text = bigText;
+        if (nominalDigits(extraText) > nominalDigits(text)) text = extraText;
+        else if (text.isEmpty()) text = extraText;
 
         String keyword = p.getString("keyword", DEFAULT_KEYWORD);
-        if (keyword != null && !keyword.trim().isEmpty()
-                && !(title + " " + text + " " + bigText).contains(keyword.trim())) return;
+        boolean keywordEmpty = keyword == null || keyword.trim().isEmpty();
+        if (keywordEmpty) {
+            // Keyword kosong = semua notifikasi package diteruskan,
+            // termasuk OTP/saldo/promo. Hanya jalan bila user sudah
+            // mengonfirmasinya eksplisit di layar utama.
+            if (!p.getBoolean("keyword_empty_confirmed", false)) {
+                log(p, "Keyword kosong belum dikonfirmasi: notifikasi "
+                    + sbn.getPackageName() + " tidak diteruskan");
+                return;
+            }
+        } else {
+            String haystack = (title + " " + text + " " + bigText + " " + extraText)
+                .toLowerCase(Locale.ROOT);
+            if (!haystack.contains(keyword.trim().toLowerCase(Locale.ROOT))) {
+                Health.recordNotificationSkipped(this);
+                return;
+            }
+        }
+        // Dedupe: callback ini juga dipanggil saat notifikasi yang
+        // sama diperbarui. Kunci+postTime+isi yang sama persis dalam
+        // ingatan persisten = update, bukan pembayaran baru.
+        if (isDuplicate(p, sbn, title, text)) return;
         Health.recordNotificationCaptured(this);
-        send(this, title, text);
+        send(this, title, text, false);
+    }
+
+    private static boolean isDuplicate(SharedPreferences p,
+            StatusBarNotification sbn, String title, String text) {
+        String fingerprint = sbn.getKey() + "|" + sbn.getPostTime()
+            + "|" + title + "|" + text;
+        synchronized (LOCK) {
+            JSONArray seen;
+            try {
+                String raw = Crypto.decrypt(p.getString(SEEN_KEY, "[]"));
+                seen = new JSONArray(raw == null ? "[]" : raw);
+            } catch (Exception e) { seen = new JSONArray(); }
+            long now = System.currentTimeMillis();
+            JSONArray kept = new JSONArray();
+            boolean duplicate = false;
+            for (int i = 0; i < seen.length(); i++) {
+                JSONObject entry = seen.optJSONObject(i);
+                if (entry == null) continue;
+                if (now - entry.optLong("ts", 0) > 24L * 3600_000L) continue;
+                if (fingerprint.equals(entry.optString("fp"))) duplicate = true;
+                kept.put(entry);
+            }
+            if (!duplicate) {
+                try { kept.put(new JSONObject().put("fp", fingerprint).put("ts", now)); }
+                catch (Exception ignored) {}
+                while (kept.length() > MAX_SEEN) kept.remove(0);
+                p.edit().putString(SEEN_KEY, Crypto.encrypt(kept.toString())).commit();
+            }
+            return duplicate;
+        }
     }
 
     @Override public void onListenerConnected() {
@@ -117,6 +197,10 @@ public class PaymentListener extends NotificationListenerService {
      * tombol tes bisa melacak event-nya sendiri di layar kesehatan.
      */
     static String send(Context ctx, String title, String text) {
+        return send(ctx, title, text, false);
+    }
+
+    static String send(Context ctx, String title, String text, boolean isTest) {
         SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
         String id = UUID.randomUUID().toString();
         synchronized (LOCK) {
@@ -127,31 +211,55 @@ public class PaymentListener extends NotificationListenerService {
                     .put("title", title)
                     .put("text", text)
                     .put("attempt", 0)
+                    .put("test", isTest)
                     .put("last_error", "")
                     .put("ts", System.currentTimeMillis()));
             } catch (Exception e) {
                 log(p, "Gagal masuk antrean: " + e.getMessage());
                 return null;
             }
-            // Antrean penuh: buang yang tertua supaya yang terbaru
-            // (paling mungkin masih relevan) tetap terkirim — tapi
-            // jangan item yang sedang dikirim flush (inFlightId):
-            // bila POST-nya gagal sementara, item itu harus tetap
-            // ada untuk di-retry.
+            // Item tes dibatasi dan tidak pernah menggeser pembayaran
+            // asli: antrean penuh / tes menumpuk = tes ditolak.
+            int testCount = 0;
+            for (int i = 0; i < q.length(); i++) {
+                JSONObject item = q.optJSONObject(i);
+                if (item != null && item.optBoolean("test", false)) testCount++;
+            }
+            if (isTest && (testCount > MAX_TEST_ITEMS || q.length() > MAX_QUEUE)) {
+                log(p, "Event tes ditolak: antrean penuh/tes menumpuk ("
+                    + q.length() + " menunggu)");
+                return null;
+            }
+            // Antrean penuh: buang item tes tertua dulu. Pembayaran
+            // asli hanya dibuang bila antrean penuh pembayaran asli
+            // semua, dan itu dicatat + diperingatkan, tidak diam-diam.
             while (q.length() > MAX_QUEUE) {
                 int dropIdx = -1;
                 for (int i = 0; i < q.length(); i++) {
                     JSONObject cand = q.optJSONObject(i);
-                    String candId = cand == null ? null : cand.optString("id");
-                    if (inFlightId == null || !inFlightId.equals(candId)) { dropIdx = i; break; }
+                    if (cand == null) continue;
+                    String candId = cand.optString("id");
+                    if (inFlightId != null && inFlightId.equals(candId)) continue;
+                    if (cand.optBoolean("test", false)) { dropIdx = i; break; }
+                    if (dropIdx < 0) dropIdx = i;
                 }
-                if (dropIdx < 0) break; // semua in-flight (tidak mungkin: maks 1)
+                if (dropIdx < 0) break;
                 JSONObject dropped = q.optJSONObject(dropIdx);
                 q.remove(dropIdx);
-                log(p, "Antrean penuh (" + MAX_QUEUE + "), item tertua dibuang: "
+                boolean wasTest = dropped != null && dropped.optBoolean("test", false);
+                if (!wasTest) {
+                    int droppedCount = p.getInt("queue_dropped_count", 0) + 1;
+                    p.edit().putInt("queue_dropped_count", droppedCount).commit();
+                    Health.warnQueueDropped(ctx, droppedCount);
+                }
+                log(p, "Antrean penuh (" + MAX_QUEUE + "), item "
+                    + (wasTest ? "tes " : "pembayaran ") + "tertua dibuang: "
                     + (dropped == null ? "?" : dropped.optString("text")));
             }
-            saveQueue(p, q);
+            if (!saveQueue(p, q)) {
+                log(p, "Gagal menyimpan antrean: event tidak masuk antrean");
+                return null;
+            }
         }
         Health.checkQueueWarning(ctx);
         flush(ctx);
@@ -232,7 +340,9 @@ public class PaymentListener extends NotificationListenerService {
                 // Konfigurasi dibaca ulang tiap percobaan: pengguna bisa
                 // membetulkan URL/secret selagi item menunggu. Konfigurasi
                 // salah BUKAN alasan membuang item.
-                String url = p.getString("url", ""), secret = p.getString("secret", "");
+                String url = p.getString("url", "");
+                String secret = Crypto.decrypt(p.getString("secret", ""));
+                if (secret == null) secret = "";
                 if (url.isEmpty() || secret.isEmpty()) {
                     Health.recordWebhookAttempt(ctx, head.optString("id"), 0,
                         "URL/secret belum diisi");
@@ -240,18 +350,20 @@ public class PaymentListener extends NotificationListenerService {
                     log(p, "URL/secret belum diisi — " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
+                    scheduleRetry(ctx, RETRY_ALARM_MS);
                     return;
                 }
                 // Secret tidak boleh jalan lewat HTTP polos.
                 // usesCleartextTraffic=false di manifest baru berlaku
                 // API 23+, jadi guard ini menutup API 21-22.
-                if (!url.toLowerCase(Locale.ROOT).startsWith("https://")) {
+                if (!isValidHttpsUrl(url)) {
                     Health.recordWebhookAttempt(ctx, head.optString("id"), 0,
-                        "URL harus https://");
+                        "URL webhook tidak valid (wajib https:// + host)");
                     setLastError(p, head, "URL harus https://");
-                    log(p, "URL harus https:// (ditolak) — " + queueSize(ctx)
+                    log(p, "URL webhook tidak valid (ditolak) — " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
+                    scheduleRetry(ctx, RETRY_ALARM_MS);
                     return;
                 }
 
@@ -290,6 +402,7 @@ public class PaymentListener extends NotificationListenerService {
                     setLastError(p, head, "HTTP " + code + " (payload ditolak permanen)");
                     log(p, "POST " + head.optString("text") + " -> HTTP " + code
                         + " (payload ditolak permanen, dibuang dari antrean)");
+                    Health.recordWebhookDropped(ctx, head.optString("id"), code);
                     removeFromQueue(p, head.optString("id"));
                     clearInFlight(head);
                     backoff = 0;
@@ -310,6 +423,7 @@ public class PaymentListener extends NotificationListenerService {
                         + " — cek URL/secret; " + queueSize(ctx)
                         + " item tetap di antrean");
                     clearInFlight(head);
+                    scheduleRetry(ctx, RETRY_ALARM_MS);
                     return;
                 }
 
@@ -323,6 +437,7 @@ public class PaymentListener extends NotificationListenerService {
                 }
                 if (backoff >= BACKOFF_MS.length) {
                     clearInFlight(head);
+                    scheduleRetry(ctx, RETRY_ALARM_MS);
                     return; // flush berikutnya mencoba lagi
                 }
                 Thread.interrupted(); // buang interrupt basi dari saat POST
@@ -366,8 +481,7 @@ public class PaymentListener extends NotificationListenerService {
     /**
      * Satu percobaan POST. Mengembalikan kode HTTP.
      *
-     * Selain field "secret" di body (dipertahankan selama masa
-     * transisi supaya server lama tetap jalan), request membawa
+     * Request membawa
      * tanda tangan HMAC-SHA256 di header:
      *   X-Mireng-Timestamp: <epoch ms saat percobaan kirim ini>
      *   X-Mireng-Signature: sha256=<hex HMAC(secret, timestamp + "." + body)>
@@ -378,6 +492,42 @@ public class PaymentListener extends NotificationListenerService {
      * menunggu lama di antrean tetap bertanda tangan segar pada tiap
      * percobaan ulang, jadi batas umur tidak membuang pembayaran sah.
      */
+    static boolean isValidHttpsUrl(String url) {
+        if (url == null) return false;
+        try {
+            URL parsed = new URL(url.trim());
+            return "https".equalsIgnoreCase(parsed.getProtocol())
+                && parsed.getHost() != null && !parsed.getHost().isEmpty()
+                && parsed.getUserInfo() == null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Jadwalkan flush terjadwal; alarm inexact, tanpa izin khusus. */
+    static void scheduleRetry(Context ctx, long delayMs) {
+        try {
+            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+            if (am == null) return;
+            Intent intent = new Intent(ctx, RetryReceiver.class);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent pi = PendingIntent.getBroadcast(ctx, 2001, intent, flags);
+            long at = System.currentTimeMillis() + delayMs;
+            if (Build.VERSION.SDK_INT >= 23) {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+            } else {
+                am.set(AlarmManager.RTC_WAKEUP, at, pi);
+            }
+        } catch (Exception ignored) {
+            // Alarm gagal bukan alasan crash; pemicu lain tetap ada.
+        }
+    }
+
+    static void scheduleRetryIfQueued(Context ctx) {
+        if (queueSize(ctx) > 0) scheduleRetry(ctx, RETRY_ALARM_MS);
+    }
+
     private static int post(String url, String secret, JSONObject item) throws Exception {
         // "id" dipertahankan untuk server lama; "event_id" adalah nama
         // yang sama untuk dedupe, "attempt" naik tiap percobaan kirim
@@ -390,8 +540,11 @@ public class PaymentListener extends NotificationListenerService {
             .put("attempt", item.optInt("attempt", 1))
             .put("ts", item.optLong("ts"))
             .put("title", item.optString("title"))
-            .put("text", item.optString("text"))
-            .put("secret", secret);
+            .put("text", item.optString("text"));
+        // Secret TIDAK lagi dikirim di body (sejak 0.2.0): bukti
+        // keaslian hanya header HMAC di bawah. BREAKING: server lama
+        // yang hanya memeriksa secret body harus pindah ke HMAC dulu
+        // sebelum APK ini dipasang.
         byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
         String timestamp = Long.toString(System.currentTimeMillis());
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
@@ -472,7 +625,8 @@ public class PaymentListener extends NotificationListenerService {
     }
 
     private static JSONArray loadQueue(SharedPreferences p) {
-        String raw = p.getString(QUEUE_KEY, "[]");
+        String raw = Crypto.decrypt(p.getString(QUEUE_KEY, "[]"));
+        if (raw == null) raw = "[]";
         try {
             return new JSONArray(raw == null ? "[]" : raw);
         } catch (Exception e) {
@@ -480,7 +634,7 @@ public class PaymentListener extends NotificationListenerService {
             // tapi jangan hilang tanpa jejak: karantina raw-nya sekali
             // ke key lain supaya bisa diselamatkan manual, baru reset.
             if (raw != null && !raw.equals(p.getString("queue_corrupt", null))) {
-                p.edit().putString("queue_corrupt", raw).commit();
+                p.edit().putString("queue_corrupt", Crypto.encrypt(raw)).commit();
                 log(p, "Antrean rusak, raw dikarantina ke queue_corrupt, direset: "
                     + e.getMessage());
             }
@@ -488,14 +642,15 @@ public class PaymentListener extends NotificationListenerService {
         }
     }
 
-    private static void saveQueue(SharedPreferences p, JSONArray q) {
+    private static boolean saveQueue(SharedPreferences p, JSONArray q) {
         // commit(), bukan apply(): item harus benar-benar tersimpan
         // sebelum dianggap masuk antrean / terhapus. Hasilnya dicek:
         // commit gagal (mis. disk penuh) tidak boleh diam-diam
         // menggugurkan janji "tersimpan sebelum kirim".
-        if (!p.edit().putString(QUEUE_KEY, q.toString()).commit()) {
-            log(p, "PERINGATAN: antrean gagal disimpan ke disk!");
-        }
+        boolean ok = p.edit()
+            .putString(QUEUE_KEY, Crypto.encrypt(q.toString())).commit();
+        if (!ok) log(p, "PERINGATAN: antrean gagal disimpan ke disk!");
+        return ok;
     }
 
     private static void removeFromQueue(SharedPreferences p, String id) {
@@ -515,17 +670,24 @@ public class PaymentListener extends NotificationListenerService {
     // Riwayat singkat (terbaru di atas, maks 5 baris): log penting
     // (item dibuang, antrean rusak) tidak langsung tertimpa log POST
     // rutin berikutnya sebelum sempat dibaca user.
+    static String lastLog(Context ctx) {
+        String raw = Crypto.decrypt(
+            ctx.getSharedPreferences("cfg", MODE_PRIVATE).getString("last", "-"));
+        return raw == null ? "-" : raw;
+    }
+
     static void log(SharedPreferences p, String msg) {
         synchronized (LOCK) {
             String line = new java.util.Date() + "  " + msg;
-            String old = p.getString("last", "");
+            String old = Crypto.decrypt(p.getString("last", ""));
+            if (old == null) old = "";
             String[] lines = (old == null || old.isEmpty())
                 ? new String[0] : old.split("\n");
             StringBuilder sb = new StringBuilder(line);
             for (int i = 0; i < lines.length && i < 4; i++) {
                 sb.append("\n").append(lines[i]);
             }
-            p.edit().putString("last", sb.toString()).apply();
+            p.edit().putString("last", Crypto.encrypt(sb.toString())).apply();
         }
     }
 }
