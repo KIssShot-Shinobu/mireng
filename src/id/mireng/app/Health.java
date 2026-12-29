@@ -141,6 +141,14 @@ final class Health {
         e.apply();
     }
 
+    static void warnQueueUndecryptable(Context ctx) {
+        warn(ctx, "queue_undecryptable",
+            "Antrean lama Mireng tidak terbaca",
+            "Antrean pembayaran lama gagal didekripsi/rusak dan raw-nya "
+                + "dikarantina (belum terkirim, tidak dibuang). Ketuk "
+                + "untuk membuka Mireng; jangan hapus data aplikasi.");
+    }
+
     static void warnQueueDropped(Context ctx, int totalDropped) {
         warn(ctx, "queue_dropped",
             "Antrean Mireng penuh: pembayaran dibuang",
@@ -400,6 +408,16 @@ final class Health {
         int dropped = p.getInt("queue_dropped_count", 0);
         if (dropped > 0) sb.append("✗ Item pembayaran pernah dibuang antrean penuh: ")
             .append(dropped).append('\n');
+        if (PaymentListener.queueQuarantinePresent(ctx)) {
+            long quarantineTs = p.getLong(
+                PaymentListener.QUEUE_QUARANTINE_TS_KEY, 0);
+            sb.append("✗ Antrean lama tidak terbaca (gagal dekripsi/rusak): "
+                + "raw dikarantina");
+            if (quarantineTs > 0) sb.append(" sejak ").append(fmt(quarantineTs));
+            sb.append(", item lama BELUM terkirim dan tidak dibuang. "
+                + "Jangan hapus data aplikasi; bila sudah dipastikan tidak "
+                + "perlu, hapus lewat tombol Hapus Karantina.\n");
+        }
         sb.append("Antrean belum terkirim: ").append(queue);
         if (queue > 0 && oldest > 0) sb.append(" (tertua sejak ").append(fmt(oldest)).append(')');
         return sb.toString();

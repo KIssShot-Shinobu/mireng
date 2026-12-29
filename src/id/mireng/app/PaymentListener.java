@@ -47,6 +47,15 @@ public class PaymentListener extends NotificationListenerService {
     static final String DEFAULT_KEYWORD = "Pembayaran QRIS";
 
     private static final String QUEUE_KEY = "queue";
+    // Karantina raw antrean yang tidak terbaca (gagal dekripsi / JSON
+    // rusak): raw tersimpan APA ADANYA di key terpisah ini (slot
+    // berikutnya *_2..*_5 bila karantina lama berbeda), supaya antrean
+    // baru tidak menghancurkannya dan item lama bisa dipulihkan
+    // otomatis bila dekripsi nanti berhasil lagi.
+    static final String QUEUE_CORRUPT_KEY = "queue_corrupt";
+    static final String QUEUE_UNDECRYPTABLE_KEY = "queue_undecryptable";
+    static final String QUEUE_QUARANTINE_TS_KEY = "queue_quarantine_ts";
+    private static final int MAX_QUARANTINE_SLOTS = 5;
     private static final int MAX_QUEUE = 500;
     private static final int MAX_TEST_ITEMS = 3;
     private static final String SEEN_KEY = "seen_notifications";
@@ -70,6 +79,10 @@ public class PaymentListener extends NotificationListenerService {
     // penuh tidak boleh membuang item ini (kegagalan sementaranya
     // nanti tidak akan ada yang mengulang).
     private static String inFlightId = null; // dijaga LOCK
+    // Raw antrean terakhir yang kegagalan bacanya sudah dicatat di log
+    // proses ini, supaya loadQueue berulang (queueSize/UI) tidak
+    // membanjiri log 5 baris. Dijaga LOCK.
+    private static String lastQueueReadFailLoggedFor = null;
 
     @Override public void onNotificationPosted(StatusBarNotification sbn) {
         SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
@@ -131,39 +144,83 @@ public class PaymentListener extends NotificationListenerService {
         // Dedupe: callback ini juga dipanggil saat notifikasi yang
         // sama diperbarui. Kunci+postTime+isi yang sama persis dalam
         // ingatan persisten = update, bukan pembayaran baru.
-        if (isDuplicate(p, sbn, title, text)) return;
-        Health.recordNotificationCaptured(this);
-        send(this, title, text, false);
-    }
-
-    private static boolean isDuplicate(SharedPreferences p,
-            StatusBarNotification sbn, String title, String text) {
+        // Fingerprint HANYA dicatat sesudah enqueue+saveQueue sukses:
+        // bila enqueue gagal (antrean tidak terbaca, simpan gagal),
+        // update notifikasi yang sama harus bisa masuk lagi, bukan
+        // terbuang sebagai "duplikat" padahal belum pernah antre.
+        // Cek+enqueue+catat di bawah LOCK yang sama supaya dua callback
+        // bersamaan tidak sama-sama lolos (LOCK reentrant di send()).
         String fingerprint = sbn.getKey() + "|" + sbn.getPostTime()
             + "|" + title + "|" + text;
         synchronized (LOCK) {
-            JSONArray seen;
-            try {
-                String raw = Crypto.decrypt(p.getString(SEEN_KEY, "[]"));
-                seen = new JSONArray(raw == null ? "[]" : raw);
-            } catch (Exception e) { seen = new JSONArray(); }
-            long now = System.currentTimeMillis();
-            JSONArray kept = new JSONArray();
-            boolean duplicate = false;
-            for (int i = 0; i < seen.length(); i++) {
-                JSONObject entry = seen.optJSONObject(i);
-                if (entry == null) continue;
-                if (now - entry.optLong("ts", 0) > 24L * 3600_000L) continue;
-                if (fingerprint.equals(entry.optString("fp"))) duplicate = true;
-                kept.put(entry);
+            if (isDuplicate(p, fingerprint)) return;
+            Health.recordNotificationCaptured(this);
+            String id = send(this, title, text, false);
+            if (id != null) {
+                recordSeen(p, fingerprint);
+            } else {
+                log(p, "Notifikasi gagal masuk antrean, fingerprint tidak "
+                    + "dicatat: update yang sama bisa masuk lagi");
             }
-            if (!duplicate) {
-                try { kept.put(new JSONObject().put("fp", fingerprint).put("ts", now)); }
-                catch (Exception ignored) {}
-                while (kept.length() > MAX_SEEN) kept.remove(0);
-                p.edit().putString(SEEN_KEY, Crypto.encrypt(kept.toString())).commit();
-            }
-            return duplicate;
         }
+    }
+
+    /** Cek duplikat saja, tanpa mencatat. Pemanggil memegang LOCK. */
+    private static boolean isDuplicate(SharedPreferences p, String fingerprint) {
+        JSONArray seen = loadSeen(p);
+        if (seen == null) return false; // seen tidak terbaca: jangan blokir pembayaran
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < seen.length(); i++) {
+            JSONObject entry = seen.optJSONObject(i);
+            if (entry == null) continue;
+            if (now - entry.optLong("ts", 0) > 24L * 3600_000L) continue;
+            if (fingerprint.equals(entry.optString("fp"))) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Catat fingerprint sesudah enqueue sukses. Pemanggil memegang LOCK.
+     * Gagal catat (seen tidak terbaca / commit gagal) hanya berisiko
+     * duplikat kirim — server mendedup event — dan dicatat di log;
+     * raw seen lama tidak ditimpa bila dekripsinya gagal.
+     */
+    private static void recordSeen(SharedPreferences p, String fingerprint) {
+        JSONArray seen = loadSeen(p);
+        if (seen == null) {
+            log(p, "PERINGATAN: daftar dedupe tidak terbaca, fingerprint "
+                + "tidak dicatat (raw lama dipertahankan)");
+            return;
+        }
+        long now = System.currentTimeMillis();
+        JSONArray kept = new JSONArray();
+        for (int i = 0; i < seen.length(); i++) {
+            JSONObject entry = seen.optJSONObject(i);
+            if (entry == null) continue;
+            if (now - entry.optLong("ts", 0) > 24L * 3600_000L) continue;
+            if (fingerprint.equals(entry.optString("fp"))) return; // sudah tercatat
+            kept.put(entry);
+        }
+        try { kept.put(new JSONObject().put("fp", fingerprint).put("ts", now)); }
+        catch (Exception ignored) {}
+        while (kept.length() > MAX_SEEN) kept.remove(0);
+        if (!p.edit().putString(SEEN_KEY, Crypto.encrypt(kept.toString())).commit()) {
+            log(p, "PERINGATAN: daftar dedupe gagal disimpan");
+        }
+    }
+
+    /**
+     * Daftar fingerprint tersimpan, atau null bila nilainya terenkripsi
+     * tapi gagal didekripsi (bedakan dari kosong "[]": raw-nya tidak
+     * boleh ditimpa). JSON rusak diperlakukan kosong — dedupe saja
+     * yang hilang, bukan pembayaran.
+     */
+    private static JSONArray loadSeen(SharedPreferences p) {
+        String stored = p.getString(SEEN_KEY, "[]");
+        String raw = Crypto.decrypt(stored);
+        if (raw == null && Crypto.isEncrypted(stored)) return null;
+        try { return new JSONArray(raw); }
+        catch (Exception e) { return new JSONArray(); }
     }
 
     @Override public void onListenerConnected() {
@@ -205,6 +262,16 @@ public class PaymentListener extends NotificationListenerService {
         String id = UUID.randomUUID().toString();
         synchronized (LOCK) {
             JSONArray q = loadQueue(p);
+            if (q == null) {
+                // Antrean lama tidak terbaca DAN raw-nya gagal
+                // dikarantina: enqueue tidak boleh menimpanya. Event
+                // ditolak terlihat (fingerprint tidak dicatat, jadi
+                // update notifikasi yang sama bisa masuk lagi).
+                log(p, "Event ditolak: antrean lama tidak terbaca dan "
+                    + "raw-nya belum aman dikarantina");
+                Health.warnQueueUndecryptable(ctx);
+                return null;
+            }
             try {
                 q.put(new JSONObject()
                     .put("id", id)
@@ -261,6 +328,9 @@ public class PaymentListener extends NotificationListenerService {
                 return null;
             }
         }
+        // Antrean lama yang dikarantina tetap harus terlihat walaupun
+        // event baru ini berhasil antre di antrean baru.
+        if (queueQuarantinePresent(ctx)) Health.warnQueueUndecryptable(ctx);
         Health.checkQueueWarning(ctx);
         flush(ctx);
         return id;
@@ -270,15 +340,44 @@ public class PaymentListener extends NotificationListenerService {
     static JSONArray queueSnapshot(Context ctx) {
         SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
         synchronized (LOCK) {
-            try { return new JSONArray(loadQueue(p).toString()); }
+            JSONArray q = loadQueue(p);
+            if (q == null) return new JSONArray();
+            try { return new JSONArray(q.toString()); }
             catch (Exception e) { return new JSONArray(); }
         }
     }
 
-    /** Jumlah item yang masih menunggu di antrean. */
+    /**
+     * Jumlah item yang masih menunggu di antrean yang terbaca.
+     * Item di karantina tidak terhitung; keberadaannya dilaporkan
+     * terpisah lewat queueQuarantinePresent()/layar kesehatan.
+     */
     static int queueSize(Context ctx) {
         SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
-        synchronized (LOCK) { return loadQueue(p).length(); }
+        synchronized (LOCK) {
+            JSONArray q = loadQueue(p);
+            return q == null ? 0 : q.length();
+        }
+    }
+
+    /** true bila ada raw antrean lama yang dikarantina belum pulih. */
+    static boolean queueQuarantinePresent(Context ctx) {
+        return queueQuarantinePresent(
+            ctx.getSharedPreferences("cfg", MODE_PRIVATE));
+    }
+
+    static boolean queueQuarantinePresent(SharedPreferences p) {
+        for (String base : new String[]{QUEUE_UNDECRYPTABLE_KEY, QUEUE_CORRUPT_KEY}) {
+            for (int slot = 0; slot < MAX_QUARANTINE_SLOTS; slot++) {
+                String v = p.getString(quarantineKey(base, slot), null);
+                if (v != null && !v.isEmpty()) return true;
+            }
+        }
+        return false;
+    }
+
+    private static String quarantineKey(String base, int slot) {
+        return slot == 0 ? base : base + "_" + (slot + 1);
     }
 
     /**
@@ -318,6 +417,16 @@ public class PaymentListener extends NotificationListenerService {
                 JSONObject head;
                 synchronized (LOCK) {
                     JSONArray q = loadQueue(p);
+                    if (q == null) {
+                        // Antrean tidak terbaca dan raw belum aman
+                        // dikarantina: jangan sentuh, coba lagi nanti.
+                        Health.warnQueueUndecryptable(ctx);
+                        scheduleRetry(ctx, RETRY_ALARM_MS);
+                        return;
+                    }
+                    if (queueQuarantinePresent(p)) {
+                        Health.warnQueueUndecryptable(ctx);
+                    }
                     if (q.length() == 0) { drained = true; return; }
                     head = q.optJSONObject(0);
                     if (head == null) { // item rusak: buang, jangan macet selamanya
@@ -470,8 +579,9 @@ public class PaymentListener extends NotificationListenerService {
                 // antrean terlihat kosong juga tidak. Restart sekali:
                 // flush berikutnya membersihkan flag di awal, jadi
                 // konfigurasi salah tidak berputar selamanya.
+                JSONArray remaining = drained ? loadQueue(p) : null;
                 restart = flushRequested
-                    || (drained && loadQueue(p).length() > 0);
+                    || (remaining != null && remaining.length() > 0);
                 flushRequested = false;
             }
             if (restart) flush(ctx);
@@ -584,6 +694,7 @@ public class PaymentListener extends NotificationListenerService {
     private static void bumpAttempt(SharedPreferences p, JSONObject head) {
         synchronized (LOCK) {
             JSONArray q = loadQueue(p);
+            if (q == null) return; // antrean terblokir: jangan timpa raw-nya
             for (int i = 0; i < q.length(); i++) {
                 JSONObject item = q.optJSONObject(i);
                 if (item != null && head.optString("id").equals(item.optString("id"))) {
@@ -604,6 +715,7 @@ public class PaymentListener extends NotificationListenerService {
     private static void setLastError(SharedPreferences p, JSONObject head, String error) {
         synchronized (LOCK) {
             JSONArray q = loadQueue(p);
+            if (q == null) return;
             for (int i = 0; i < q.length(); i++) {
                 JSONObject item = q.optJSONObject(i);
                 if (item != null && head.optString("id").equals(item.optString("id"))) {
@@ -624,22 +736,203 @@ public class PaymentListener extends NotificationListenerService {
         }
     }
 
+    /**
+     * Baca antrean persisten. Pemanggil memegang LOCK.
+     *
+     * Mengembalikan null HANYA bila antrean lama tidak terbaca
+     * (dekripsi gagal / JSON rusak) DAN raw-nya belum berhasil
+     * dikarantina: pemanggil tidak boleh menyimpan antrean apa pun
+     * dalam keadaan ini, karena itu menimpa pembayaran yang belum
+     * terkirim. Bila karantina raw berhasil (commit), antrean
+     * direset kosong supaya pembayaran baru tetap bisa antre tanpa
+     * menghancurkan raw lama; item karantina dipulihkan otomatis
+     * oleh recoverQuarantinedQueue() begitu bisa dibaca lagi.
+     * Antrean yang memang kosong ("[]"/belum ada) bukan kegagalan.
+     */
     private static JSONArray loadQueue(SharedPreferences p) {
-        String raw = Crypto.decrypt(p.getString(QUEUE_KEY, "[]"));
-        if (raw == null) raw = "[]";
-        try {
-            return new JSONArray(raw == null ? "[]" : raw);
-        } catch (Exception e) {
-            // Antrean rusak tidak boleh memacetkan pengiriman selamanya,
-            // tapi jangan hilang tanpa jejak: karantina raw-nya sekali
-            // ke key lain supaya bisa diselamatkan manual, baru reset.
-            if (raw != null && !raw.equals(p.getString("queue_corrupt", null))) {
-                p.edit().putString("queue_corrupt", Crypto.encrypt(raw)).commit();
-                log(p, "Antrean rusak, raw dikarantina ke queue_corrupt, direset: "
-                    + e.getMessage());
-            }
-            return new JSONArray();
+        String stored = p.getString(QUEUE_KEY, "[]");
+        if (stored == null || stored.isEmpty()) stored = "[]";
+        String raw = Crypto.decrypt(stored);
+        if (raw == null && Crypto.isEncrypted(stored)) {
+            // Terenkripsi tapi gagal didekripsi (kunci Keystore
+            // hilang/rusak): BUKAN antrean kosong. Jangan pernah
+            // memperlakukannya sebagai "[]" lalu menimpanya.
+            return quarantineAndReset(p, QUEUE_UNDECRYPTABLE_KEY, stored,
+                "Antrean gagal didekripsi, raw dikarantina ke "
+                    + QUEUE_UNDECRYPTABLE_KEY
+                    + " (item lama belum terkirim, tidak dibuang)");
         }
+        JSONArray q;
+        try {
+            q = new JSONArray(raw);
+        } catch (Exception e) {
+            return quarantineAndReset(p, QUEUE_CORRUPT_KEY, stored,
+                "Antrean rusak, raw dikarantina ke " + QUEUE_CORRUPT_KEY
+                    + " (item lama belum terkirim, tidak dibuang): "
+                    + e.getMessage());
+        }
+        return recoverQuarantinedQueue(p, q);
+    }
+
+    /**
+     * Karantina raw antrean tak terbaca apa adanya, baru reset antrean
+     * aktif. Mengembalikan antrean kosong bila raw sudah aman di
+     * karantina, atau null bila karantina gagal (slot penuh/commit
+     * gagal) sehingga raw di QUEUE_KEY adalah satu-satunya salinan
+     * dan tidak boleh ditimpa.
+     */
+    private static JSONArray quarantineAndReset(SharedPreferences p,
+            String baseKey, String stored, String logMsg) {
+        if (!quarantineRaw(p, baseKey, stored)) {
+            logQueueReadFailOnce(p, stored,
+                "PERINGATAN: antrean tidak terbaca dan raw-nya gagal "
+                    + "dikarantina; antrean dipertahankan apa adanya, "
+                    + "event baru ditolak sampai bisa diselamatkan");
+            return null;
+        }
+        logQueueReadFailOnce(p, stored, logMsg);
+        // Reset hanya SESUDAH karantina ter-commit. Reset yang gagal
+        // tidak fatal: raw lama tetap di QUEUE_KEY + karantina, dan
+        // load berikutnya mencoba lagi; saveQueue pemanggil (mis.
+        // enqueue baru) juga aman karena raw sudah tersalin.
+        saveQueue(p, new JSONArray());
+        return new JSONArray();
+    }
+
+    /**
+     * Salin raw ke slot karantina pertama yang kosong (atau yang sudah
+     * berisi raw yang sama persis). Karantina lama yang berbeda tidak
+     * pernah ditimpa. true hanya bila raw terbukti tersimpan.
+     */
+    private static boolean quarantineRaw(SharedPreferences p,
+            String baseKey, String stored) {
+        for (int slot = 0; slot < MAX_QUARANTINE_SLOTS; slot++) {
+            String existing = p.getString(quarantineKey(baseKey, slot), null);
+            if (stored.equals(existing)) return true;
+            if (existing == null || existing.isEmpty()) {
+                return p.edit()
+                    .putString(quarantineKey(baseKey, slot), stored)
+                    .putLong(QUEUE_QUARANTINE_TS_KEY,
+                        System.currentTimeMillis())
+                    .commit();
+            }
+        }
+        return false;
+    }
+
+    /** Hapus karantina atas keputusan eksplisit pengguna (tombol
+     *  konfirmasi dua ketuk di MainActivity): jalur bersih untuk
+     *  karantina korup lama yang tidak akan pernah pulih sendiri.
+     *  Tidak pernah dipanggil otomatis. */
+    static boolean discardQuarantine(Context ctx) {
+        SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
+        synchronized (LOCK) {
+            SharedPreferences.Editor editor = p.edit();
+            for (String base : new String[]{QUEUE_UNDECRYPTABLE_KEY, QUEUE_CORRUPT_KEY})
+                for (int slot = 0; slot < MAX_QUARANTINE_SLOTS; slot++)
+                    editor.remove(quarantineKey(base, slot));
+            editor.remove(QUEUE_QUARANTINE_TS_KEY);
+            boolean ok = editor.commit();
+            if (ok) log(p, "Karantina antrean dihapus atas keputusan pengguna");
+            return ok;
+        }
+    }
+
+    /**
+     * Pulihkan item karantina yang sekarang bisa dibaca lagi (mis.
+     * kunci Keystore kembali) ke depan antrean aktif — item lama
+     * terkirim lebih dulu — tanpa duplikat per id. Karantina hanya
+     * dibersihkan sesudah antrean gabungan ter-commit; bila simpan
+     * gagal, antrean aktif dikembalikan apa adanya dan karantina
+     * dipertahankan untuk percobaan berikutnya (mengembalikan item
+     * pulihan tanpa menyimpannya bisa mengirim ulang tanpa henti).
+     */
+    private static JSONArray recoverQuarantinedQueue(
+            SharedPreferences p, JSONArray q) {
+        if (!queueQuarantinePresent(p)) return q;
+        JSONArray merged = new JSONArray();
+        java.util.List<String> recoveredKeys = new java.util.ArrayList<>();
+        for (String base : new String[]{QUEUE_UNDECRYPTABLE_KEY, QUEUE_CORRUPT_KEY}) {
+            for (int slot = 0; slot < MAX_QUARANTINE_SLOTS; slot++) {
+                String key = quarantineKey(base, slot);
+                String stored = p.getString(key, null);
+                if (stored == null || stored.isEmpty()) continue;
+                String raw = Crypto.decrypt(stored);
+                if (raw == null) continue; // masih tidak terbaca: pertahankan
+                JSONArray old;
+                try { old = new JSONArray(raw); }
+                catch (Exception e) { continue; } // masih rusak: pertahankan
+                for (int i = 0; i < old.length(); i++) {
+                    JSONObject item = old.optJSONObject(i);
+                    if (item == null) continue;
+                    boolean hadNoId = item.optString("id").isEmpty();
+                    if (hadNoId) {
+                        try { item.put("id", UUID.randomUUID().toString()); }
+                        catch (Exception ignored) {}
+                    }
+                    if (!containsItem(merged, item, hadNoId) && !containsItem(q, item, hadNoId)) {
+                        merged.put(item);
+                    }
+                }
+                recoveredKeys.add(key);
+            }
+        }
+        if (recoveredKeys.isEmpty()) return q;
+        for (int i = 0; i < q.length(); i++) merged.put(q.opt(i));
+        if (!saveQueue(p, merged)) {
+            log(p, "PERINGATAN: antrean karantina terbaca lagi tapi "
+                + "gagal digabung ke antrean aktif; karantina dipertahankan");
+            return q;
+        }
+        SharedPreferences.Editor editor = p.edit();
+        for (String key : recoveredKeys) editor.remove(key);
+        if (!queueQuarantinePresentAfter(p, recoveredKeys)) {
+            editor.remove(QUEUE_QUARANTINE_TS_KEY);
+        }
+        // Bila bersih-bersih ini gagal, load berikutnya menggabung
+        // lagi tapi dedup per id mencegah duplikat, lalu mencoba lagi.
+        editor.commit();
+        log(p, "Antrean karantina pulih: " + merged.length()
+            + " item di antrean aktif");
+        return merged;
+    }
+
+    private static boolean queueQuarantinePresentAfter(
+            SharedPreferences p, java.util.List<String> removedKeys) {
+        for (String base : new String[]{QUEUE_UNDECRYPTABLE_KEY, QUEUE_CORRUPT_KEY}) {
+            for (int slot = 0; slot < MAX_QUARANTINE_SLOTS; slot++) {
+                String key = quarantineKey(base, slot);
+                if (removedKeys.contains(key)) continue;
+                String v = p.getString(key, null);
+                if (v != null && !v.isEmpty()) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsItem(JSONArray q, JSONObject item, boolean itemHadNoId) {
+        for (int i = 0; i < q.length(); i++) {
+            JSONObject other = q.optJSONObject(i);
+            if (other == null) continue;
+            String id = item.optString("id");
+            if (!id.isEmpty() && id.equals(other.optString("id"))) return true;
+            // Item lama tanpa id mendapat id baru tiap pemulihan,
+            // jadi id saja tidak cukup: judul+isi+ts masuk antrean
+            // yang sama persis adalah item yang sama.
+            if (itemHadNoId && item.optLong("ts") > 0
+                    && item.optString("title").equals(other.optString("title"))
+                    && item.optString("text").equals(other.optString("text"))
+                    && item.optLong("ts") == other.optLong("ts")) return true;
+        }
+        return false;
+    }
+
+    private static void logQueueReadFailOnce(SharedPreferences p,
+            String stored, String msg) {
+        String marker = stored.length() + ":" + stored.hashCode();
+        if (marker.equals(lastQueueReadFailLoggedFor)) return;
+        lastQueueReadFailLoggedFor = marker;
+        log(p, msg);
     }
 
     private static boolean saveQueue(SharedPreferences p, JSONArray q) {
@@ -656,6 +949,7 @@ public class PaymentListener extends NotificationListenerService {
     private static void removeFromQueue(SharedPreferences p, String id) {
         synchronized (LOCK) {
             JSONArray q = loadQueue(p);
+            if (q == null) return;
             for (int i = 0; i < q.length(); i++) {
                 JSONObject item = q.optJSONObject(i);
                 if (item != null && id.equals(item.optString("id"))) {

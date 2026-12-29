@@ -187,7 +187,13 @@ public class MainActivity extends Activity {
 
         Button resend = new Button(this); resend.setText("Kirim Ulang Antrean");
         resend.setOnClickListener(v -> saveWithChecks.run(() -> {
-            if (PaymentListener.queueSize(this) == 0) {
+            if (PaymentListener.queueSize(this) == 0
+                    && PaymentListener.queueQuarantinePresent(this)) {
+                Toast.makeText(this, "Antrean lama tidak terbaca dan "
+                    + "dikarantina — lihat Kesehatan Mireng di atas",
+                    Toast.LENGTH_LONG).show();
+                PaymentListener.flush(this);
+            } else if (PaymentListener.queueSize(this) == 0) {
                 Toast.makeText(this, "Antrean kosong", Toast.LENGTH_SHORT).show();
             } else {
                 PaymentListener.flush(this);
@@ -197,6 +203,28 @@ public class MainActivity extends Activity {
                 last.postDelayed(this::refreshLast, d);
         }));
         root.addView(resend);
+
+        Button discardQuarantine = new Button(this);
+        discardQuarantine.setText("Hapus Karantina Antrean Rusak");
+        final long[] discardArmAt = {0};
+        discardQuarantine.setOnClickListener(v -> {
+            if (!PaymentListener.queueQuarantinePresent(this)) {
+                Toast.makeText(this, "Tidak ada karantina antrean",
+                    Toast.LENGTH_SHORT).show();
+            } else if (System.currentTimeMillis() - discardArmAt[0] > 10000) {
+                discardArmAt[0] = System.currentTimeMillis();
+                Toast.makeText(this, "Item karantina belum terkirim dan "
+                    + "akan hilang permanen. Ketuk lagi untuk menghapus.",
+                    Toast.LENGTH_LONG).show();
+            } else if (PaymentListener.discardQuarantine(this)) {
+                discardArmAt[0] = 0;
+                Toast.makeText(this, "Karantina antrean dihapus",
+                    Toast.LENGTH_SHORT).show();
+                refreshLast();
+            } else Toast.makeText(this, "Gagal menghapus karantina",
+                Toast.LENGTH_LONG).show();
+        });
+        root.addView(discardQuarantine);
 
         queueView = new TextView(this);
         root.addView(queueView);
@@ -243,7 +271,11 @@ public class MainActivity extends Activity {
         if (queueView == null) return;
         JSONArray q = PaymentListener.queueSnapshot(this);
         if (q.length() == 0) {
-            queueView.setText("\nAntrean: kosong");
+            queueView.setText(PaymentListener.queueQuarantinePresent(this)
+                ? "\nAntrean aktif: kosong, tapi antrean lama tidak "
+                    + "terbaca dan dikarantina (belum terkirim, tidak "
+                    + "dibuang) — lihat Kesehatan Mireng di atas"
+                : "\nAntrean: kosong");
             return;
         }
         StringBuilder sb = new StringBuilder("\nAntrean (tertua dulu):");
