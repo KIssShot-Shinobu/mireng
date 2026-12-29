@@ -12,7 +12,17 @@
 - Dedupe notifikasi yang sama (key+postTime+isi, ringkasan grup
   diabaikan), kata kunci tidak peka huruf besar/kecil dan membaca
   sub-text/text-lines/MessagingStyle. Kata kunci kosong hanya jalan
-  sesudah konfirmasi eksplisit.
+  sesudah konfirmasi eksplisit. Fingerprint dedupe hanya dicatat
+  sesudah notifikasi berhasil masuk antrean persisten; enqueue yang
+  gagal tidak membuat update notifikasi yang sama terbuang sebagai
+  duplikat.
+- Antrean yang gagal didekripsi/rusak tidak lagi diperlakukan sebagai
+  antrean kosong: raw-nya dikarantina apa adanya ke key terpisah
+  (`queue_undecryptable`/`queue_corrupt`) sebelum antrean aktif
+  direset, diperingatkan di layar kesehatan + notifikasi lokal, dan
+  itemnya dipulihkan otomatis ke antrean aktif begitu bisa dibaca
+  lagi. Bila karantina gagal, event baru ditolak terlihat daripada
+  menimpa raw lama.
 - Retry terjadwal (alarm 15 menit + setelah restart) sesudah backoff
   habis; URL webhook tidak valid ditolak sebagai konfigurasi salah.
 - Antrean maks 500; item tes maks 3 dan tidak menggeser pembayaran

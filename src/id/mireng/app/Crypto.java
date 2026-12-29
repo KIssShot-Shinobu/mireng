@@ -50,6 +50,17 @@ final class Crypto {
         }
     }
 
+    /** true bila nilai tersimpan berbentuk ciphertext Mireng. */
+    static boolean isEncrypted(String stored) {
+        return stored != null && stored.startsWith(PREFIX);
+    }
+
+    /**
+     * Dekripsi nilai tersimpan. Mengembalikan null HANYA bila nilai
+     * terenkripsi tapi tidak bisa didekripsi (kunci hilang/rusak, API
+     * <23, ciphertext rusak) — pemanggil wajib membedakan ini dari
+     * nilai kosong/plaintext, dan tidak boleh menimpa raw-nya.
+     */
     static String decrypt(String stored) {
         if (stored == null || !stored.startsWith(PREFIX)) return stored;
         if (!supported()) return null;
