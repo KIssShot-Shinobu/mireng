@@ -108,6 +108,8 @@ final class Health {
             .putInt("health_last_attempt_code", code)
             .putString("health_last_attempt_error", error == null ? "" : error)
             .apply();
+        // Riwayat halaman khusus: item masih di antrean saat ini.
+        History.record(ctx, eventId, code, error);
     }
 
     static void recordWebhookSuccess(Context ctx, String eventId, int code) {

@@ -278,6 +278,10 @@ public class MainActivity extends Activity {
                 last.postDelayed(this::refreshLast, d);
         }));
 
+        Button historyBtn = button(actionHost, "Lihat Riwayat Pengiriman", false);
+        historyBtn.setOnClickListener(v ->
+            startActivity(new Intent(this, HistoryActivity.class)));
+
         // Tautan Pengaturan webhook (buka-tutup).
         settingsToggle = new TextView(this);
         settingsToggle.setTextSize(15);
