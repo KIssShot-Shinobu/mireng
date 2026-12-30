@@ -5,7 +5,8 @@
 
 **Mireng** (Jawa: *mendengarkan*) adalah aplikasi Android super kecil yang
 mendengarkan notifikasi pembayaran dari aplikasi merchant — bawaan:
-**GoPay Merchant**, notifikasi berisi **"Pembayaran QRIS"** — lalu
+**GoPay Merchant**, notifikasi pembayaran QRIS masuk (termasuk
+**Tagihan QRIS**/invoice) — lalu
 meneruskannya ke webhook milikmu. Dengan itu servermu bisa memverifikasi
 pembayaran QRIS secara otomatis, tanpa payment gateway, tanpa MacroDroid,
 dan tanpa APK modifikasi yang tidak jelas isinya.
@@ -43,7 +44,8 @@ Mireng hanya mengantar notifikasinya; pencocokan order adalah tugas servermu
   [`PaymentListener.java`](src/id/mireng/app/PaymentListener.java).
 - **Sempit dengan sengaja** — hanya package aplikasi yang kamu atur
   (bawaan `com.gojek.gopaymerchant`) dan hanya notifikasi yang mengandung
-  kata kunci yang kamu atur (bawaan `Pembayaran QRIS`). Notifikasi lain
+  kata kunci yang kamu atur (bawaan `Pembayaran QRIS, Tagihan QRIS`;
+  pisah koma = atau). Notifikasi lain
   tidak dikirim ke mana pun.
 - **Bisa diganti target** — package dan kata kunci bisa diubah di layar
   utama, jadi aplikasi merchant lain pun bisa, selama format notifikasinya
@@ -155,7 +157,8 @@ Di HP listener, buka **Mireng**, lalu:
    untuk GoPay Merchant, atau ganti untuk aplikasi merchant lain.
    Dikosongkan pun tidak apa-apa: package kosong kembali ke bawaan
    `com.gojek.gopaymerchant` (GoPay Merchant).
-4. **Kata kunci notifikasi** — biarkan `Pembayaran QRIS`, atau sesuaikan
+4. **Kata kunci notifikasi** — biarkan `Pembayaran QRIS, Tagihan QRIS`
+   (pembayaran tagihan/invoice ikut tertangkap), atau sesuaikan
    (pencocokan peka huruf besar/kecil). Kosongkan bila semua notifikasi
    dari aplikasi itu mau diteruskan (tidak disarankan).
 5. Ketuk **Simpan**. (Tombol tes di langkah 8 juga menyimpan otomatis,
