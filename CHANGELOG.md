@@ -1,6 +1,6 @@
 # Changelog
 
-## Belum rilis
+## 1.2.1 — 2026-12-30
 
 - Pembayaran Tagihan QRIS/invoice GoPay Merchant sekarang ikut
   tertangkap: kata kunci bawaan jadi `Pembayaran QRIS, Tagihan QRIS`
