@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.3.0-beta — belum rilis (draft)
+
+- Picker multi-aplikasi pembayaran: preset merchant QRIS/e-wallet/bank
+  dengan toggle opt-in per aplikasi, cari + filter kategori, aplikasi
+  terpasang di atas (deteksi via `<queries>`, tanpa
+  `QUERY_ALL_PACKAGES`), label status Terverifikasi/Beta jujur, detail
+  contoh notifikasi + kata kunci per preset. Bawaan hanya GoPay
+  Merchant aktif; jalur manual lama (package + kata kunci) tetap jalan.
+- Listener mencocokkan preset aktif mana pun (package + kata kunci +
+  nominal rupiah terbaca; promo/gagal/pencairan diabaikan). Payload
+  webhook menambah `app` dan `amount`, field lama tidak berubah.
+  Antrean/dedupe/HMAC tidak berubah perilakunya.
+- UI Material Design 3 minimalis tanpa library: menu bawah 5 tab
+  berikon (Beranda, Aplikasi, Riwayat, Webhook, Atur), tema gelap
+  mengikuti sistem (bisa dipaksa), onboarding disclosure izin,
+  opsi samarkan nomor panjang di payload.
+- versionCode 5. Preset Beta belum diuji di HP nyata; nominal
+  notifikasi bisa bersih setelah MDR.
+
 ## 1.2.0 — 2026-12-30
 
 - Layar kesehatan: status listener/antrean/webhook, peringatan lokal,

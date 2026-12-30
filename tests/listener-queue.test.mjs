@@ -27,7 +27,7 @@ function section(src, start, end) {
 test("fingerprint dicatat hanya sesudah send() sukses", () => {
   const posted = section(listener, "String fingerprint = sbn.getKey()",
     "private static boolean isDuplicate");
-  const sendAt = posted.indexOf("String id = send(this, title, text, false)");
+  const sendAt = posted.indexOf("String id = send(this, title, text, false, appId, amount)");
   const recordAt = posted.indexOf("recordSeen(p, fingerprint)");
   assert.ok(sendAt !== -1 && recordAt > sendAt,
     "recordSeen harus sesudah send()");
