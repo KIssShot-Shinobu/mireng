@@ -24,9 +24,12 @@ import java.util.UUID;
  * Mireng — meneruskan notifikasi pembayaran merchant ke webhook milikmu.
  *
  * Secara bawaan hanya mendengarkan GoPay Merchant
- * (com.gojek.gopaymerchant) dan hanya notifikasi yang mengandung
- * "Pembayaran QRIS". Package aplikasi dan kata kuncinya bisa diganti
- * di layar utama, misalnya untuk aplikasi merchant lain.
+ * (com.gojek.gopaymerchant) dan hanya notifikasi pembayaran QRIS
+ * yang masuk — termasuk pembayaran Tagihan QRIS/invoice, yang
+ * frasanya tidak selalu "Pembayaran QRIS" persis (lihat
+ * KeywordMatcher). Package aplikasi dan kata kuncinya bisa diganti
+ * di layar utama, misalnya untuk aplikasi merchant lain; kata kunci
+ * boleh beberapa alternatif dipisah koma.
  *
  * Notifikasi lain tidak dibaca isinya lebih jauh dan tidak dikirim
  * ke mana pun.
@@ -44,7 +47,7 @@ import java.util.UUID;
  */
 public class PaymentListener extends NotificationListenerService {
     static final String DEFAULT_PACKAGE = "com.gojek.gopaymerchant";
-    static final String DEFAULT_KEYWORD = "Pembayaran QRIS";
+    static final String DEFAULT_KEYWORD = KeywordMatcher.DEFAULT_KEYWORD;
 
     private static final String QUEUE_KEY = "queue";
     // Karantina raw antrean yang tidak terbaca (gagal dekripsi / JSON
@@ -134,9 +137,8 @@ public class PaymentListener extends NotificationListenerService {
                 return;
             }
         } else {
-            String haystack = (title + " " + text + " " + bigText + " " + extraText)
-                .toLowerCase(Locale.ROOT);
-            if (!haystack.contains(keyword.trim().toLowerCase(Locale.ROOT))) {
+            String haystack = title + " " + text + " " + bigText + " " + extraText;
+            if (!KeywordMatcher.matches(keyword, haystack)) {
                 Health.recordNotificationSkipped(this);
                 return;
             }

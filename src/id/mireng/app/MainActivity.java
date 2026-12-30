@@ -201,9 +201,18 @@ public class MainActivity extends Activity {
             | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         EditText pkg = field(settingsHost, "Package aplikasi merchant", "Package aplikasi merchant",
             p.getString("package", PaymentListener.DEFAULT_PACKAGE));
-        EditText keyword = field(settingsHost, "Kata kunci notifikasi (kosong = semua, perlu konfirmasi)",
-            "Kata kunci notifikasi",
-            p.getString("keyword", PaymentListener.DEFAULT_KEYWORD));
+        // Kata kunci bawaan lama ditampilkan sebagai bawaan baru
+        // (sudah termasuk Tagihan QRIS), supaya sekali simpan
+        // konfigurasinya ikut termigrasi. Matcher-nya sendiri juga
+        // memperluas bawaan lama, jadi pembayaran tagihan tertangkap
+        // walau pengguna belum pernah membuka pengaturan ini.
+        String storedKeyword = p.getString("keyword", PaymentListener.DEFAULT_KEYWORD);
+        if (KeywordMatcher.isDefaultKeyword(storedKeyword)) {
+            storedKeyword = PaymentListener.DEFAULT_KEYWORD;
+        }
+        EditText keyword = field(settingsHost,
+            "Kata kunci notifikasi (pisah koma = atau; kosong = semua, perlu konfirmasi)",
+            "Kata kunci notifikasi", storedKeyword);
 
         // commit(), bukan apply(): konfigurasi jarang disimpan dan
         // murah; item tes masuk antrean secara sinkron, jadi URL/secret

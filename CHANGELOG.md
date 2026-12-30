@@ -1,5 +1,13 @@
 # Changelog
 
+## Belum rilis
+
+- Pembayaran Tagihan QRIS/invoice GoPay Merchant sekarang ikut
+  tertangkap: kata kunci bawaan jadi `Pembayaran QRIS, Tagihan QRIS`
+  dan bawaan lama `Pembayaran QRIS` yang tersimpan di HP diperluas
+  otomatis (notifikasi QRIS + nominal + tanda uang masuk, urutan kata
+  bebas). Kata kunci kini boleh beberapa alternatif dipisah koma.
+
 ## 1.2.0 — 2026-12-30
 
 - Layar kesehatan: status listener/antrean/webhook, peringatan lokal,
