@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 — belum rilis
+## 1.2.0 — 2026-12-30
 
 - Layar kesehatan: status listener/antrean/webhook, peringatan lokal,
   tes tiga tahap terikat event tes sendiri. Tes membuktikan antrean +
@@ -29,8 +29,13 @@
   asli; kegagalan simpan antrean/konfigurasi terlihat di UI.
 - Secret/antrean/log terenkripsi Android Keystore (API 23+), layar
   utama FLAG_SECURE, izin notifikasi Android 13+ diminta runtime.
-- versionCode 3. Artifact CI debug-signed bukan rilis; rilis wajib
-  keystore sendiri (lihat README/SECURITY).
+- Tampilan hijau bersih + halaman riwayat pengiriman webhook:
+  ringkasan Sukses/Gagal/Antre, pencarian, filter status + tanggal,
+  kartu per pengiriman dengan detail (riwayat terenkripsi maks 500,
+  tanpa secret/URL).
+- versionCode 4. APK rilis debug-signed untuk sideload pemakaian
+  sendiri; build sendiri dengan keystore tetap bila ingin update
+  mulus (lihat README/SECURITY).
 
 ## 1.1.0 — 2026-12-14
 
