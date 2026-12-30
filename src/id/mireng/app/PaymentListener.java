@@ -25,8 +25,10 @@ import java.util.UUID;
  *
  * Secara bawaan hanya mendengarkan GoPay Merchant
  * (com.gojek.gopaymerchant) dan hanya notifikasi yang mengandung
- * "Pembayaran QRIS". Package aplikasi dan kata kuncinya bisa diganti
- * di layar utama, misalnya untuk aplikasi merchant lain.
+ * "Pembayaran QRIS". Pengguna bisa memilih aplikasi pembayaran lain
+ * di picker (lihat Presets.java, opt-in per aplikasi, status
+ * Terverifikasi/Beta jujur), dan jalur manual lama (package + kata
+ * kunci sendiri) tetap jalan untuk konfigurasi yang sudah ada.
  *
  * Notifikasi lain tidak dibaca isinya lebih jauh dan tidak dikirim
  * ke mana pun.
@@ -86,9 +88,6 @@ public class PaymentListener extends NotificationListenerService {
 
     @Override public void onNotificationPosted(StatusBarNotification sbn) {
         SharedPreferences p = getSharedPreferences("cfg", MODE_PRIVATE);
-        String pkg = p.getString("package", DEFAULT_PACKAGE);
-        if (pkg == null || pkg.trim().isEmpty()) pkg = DEFAULT_PACKAGE;
-        if (!pkg.trim().equals(sbn.getPackageName())) return;
         // Ringkasan grup bukan pembayaran itu sendiri; isinya duplikat
         // notifikasi anak yang juga datang terpisah.
         Notification notif = sbn.getNotification();
@@ -122,24 +121,39 @@ public class PaymentListener extends NotificationListenerService {
         if (nominalDigits(extraText) > nominalDigits(text)) text = extraText;
         else if (text.isEmpty()) text = extraText;
 
-        String keyword = p.getString("keyword", DEFAULT_KEYWORD);
-        boolean keywordEmpty = keyword == null || keyword.trim().isEmpty();
-        if (keywordEmpty) {
-            // Keyword kosong = semua notifikasi package diteruskan,
-            // termasuk OTP/saldo/promo. Hanya jalan bila user sudah
-            // mengonfirmasinya eksplisit di layar utama.
-            if (!p.getBoolean("keyword_empty_confirmed", false)) {
-                log(p, "Keyword kosong belum dikonfirmasi: notifikasi "
-                    + sbn.getPackageName() + " tidak diteruskan");
-                return;
-            }
+        String haystack = title + " " + text + " " + bigText + " " + extraText;
+        // Jalur preset: aplikasi pembayaran pilihan pengguna di picker.
+        Presets.Preset preset = Presets.match(p, sbn.getPackageName(), haystack);
+        String appId;
+        long amount;
+        if (preset != null) {
+            appId = preset.id;
+            amount = Presets.parseAmount(haystack);
         } else {
-            String haystack = (title + " " + text + " " + bigText + " " + extraText)
-                .toLowerCase(Locale.ROOT);
-            if (!haystack.contains(keyword.trim().toLowerCase(Locale.ROOT))) {
+            // Jalur manual lama: package + kata kunci sendiri, supaya
+            // konfigurasi sebelum picker ada tidak rusak.
+            if (!Presets.manualEnabled(p)) return;
+            String pkg = p.getString("package", DEFAULT_PACKAGE);
+            if (pkg == null || pkg.trim().isEmpty()) pkg = DEFAULT_PACKAGE;
+            if (!pkg.trim().equals(sbn.getPackageName())) return;
+            String keyword = p.getString("keyword", DEFAULT_KEYWORD);
+            boolean keywordEmpty = keyword == null || keyword.trim().isEmpty();
+            if (keywordEmpty) {
+                // Keyword kosong = semua notifikasi package diteruskan,
+                // termasuk OTP/saldo/promo. Hanya jalan bila user sudah
+                // mengonfirmasinya eksplisit di layar utama.
+                if (!p.getBoolean("keyword_empty_confirmed", false)) {
+                    log(p, "Keyword kosong belum dikonfirmasi: notifikasi "
+                        + sbn.getPackageName() + " tidak diteruskan");
+                    return;
+                }
+            } else if (!haystack.toLowerCase(Locale.ROOT)
+                    .contains(keyword.trim().toLowerCase(Locale.ROOT))) {
                 Health.recordNotificationSkipped(this);
                 return;
             }
+            appId = "manual";
+            amount = Presets.parseAmount(haystack);
         }
         // Dedupe: callback ini juga dipanggil saat notifikasi yang
         // sama diperbarui. Kunci+postTime+isi yang sama persis dalam
@@ -155,7 +169,7 @@ public class PaymentListener extends NotificationListenerService {
         synchronized (LOCK) {
             if (isDuplicate(p, fingerprint)) return;
             Health.recordNotificationCaptured(this);
-            String id = send(this, title, text, false);
+            String id = send(this, title, text, false, appId, amount);
             if (id != null) {
                 recordSeen(p, fingerprint);
             } else {
@@ -258,6 +272,11 @@ public class PaymentListener extends NotificationListenerService {
     }
 
     static String send(Context ctx, String title, String text, boolean isTest) {
+        return send(ctx, title, text, isTest, "", -1);
+    }
+
+    static String send(Context ctx, String title, String text, boolean isTest,
+                       String appId, long amount) {
         SharedPreferences p = ctx.getSharedPreferences("cfg", MODE_PRIVATE);
         String id = UUID.randomUUID().toString();
         synchronized (LOCK) {
@@ -273,10 +292,13 @@ public class PaymentListener extends NotificationListenerService {
                 return null;
             }
             try {
-                q.put(new JSONObject()
+                JSONObject item = new JSONObject()
                     .put("id", id)
                     .put("title", title)
-                    .put("text", text)
+                    .put("text", text);
+                if (appId != null && !appId.isEmpty()) item.put("app", appId);
+                if (amount > 0) item.put("amount", amount);
+                q.put(item
                     .put("attempt", 0)
                     .put("test", isTest)
                     .put("last_error", "")
@@ -485,7 +507,7 @@ public class PaymentListener extends NotificationListenerService {
                 bumpAttempt(p, head);
                 long attemptStart = System.currentTimeMillis();
                 try {
-                    code = post(url, secret, head);
+                    code = post(url, secret, head, p.getBoolean("mask_text", false));
                 } catch (Exception e) {
                     code = -1;
                     attemptError = String.valueOf(e.getMessage());
@@ -638,7 +660,8 @@ public class PaymentListener extends NotificationListenerService {
         if (queueSize(ctx) > 0) scheduleRetry(ctx, RETRY_ALARM_MS);
     }
 
-    private static int post(String url, String secret, JSONObject item) throws Exception {
+    private static int post(String url, String secret, JSONObject item,
+                            boolean maskText) throws Exception {
         // "id" dipertahankan untuk server lama; "event_id" adalah nama
         // yang sama untuk dedupe, "attempt" naik tiap percobaan kirim
         // event yang sama. Title/text dikirim apa adanya (raw): parsing
@@ -649,8 +672,14 @@ public class PaymentListener extends NotificationListenerService {
             .put("event_id", item.optString("id"))
             .put("attempt", item.optInt("attempt", 1))
             .put("ts", item.optLong("ts"))
-            .put("title", item.optString("title"))
-            .put("text", item.optString("text"));
+            .put("title", maskText ? maskLongNumbers(item.optString("title"))
+                                   : item.optString("title"))
+            .put("text", maskText ? maskLongNumbers(item.optString("text"))
+                                  : item.optString("text"));
+        // Field tambahan picker multi-aplikasi; server lama yang hanya
+        // membaca id/ts/title/text tidak terpengaruh.
+        if (!item.optString("app").isEmpty()) body.put("app", item.optString("app"));
+        if (item.optLong("amount", -1) > 0) body.put("amount", item.optLong("amount"));
         // Secret TIDAK lagi dikirim di body (sejak 0.2.0): bukti
         // keaslian hanya header HMAC di bawah. BREAKING: server lama
         // yang hanya memeriksa secret body harus pindah ke HMAC dulu
@@ -674,6 +703,32 @@ public class PaymentListener extends NotificationListenerService {
         int code = c.getResponseCode();
         c.disconnect();
         return code;
+    }
+
+    /**
+     * Samarkan rangkaian digit panjang (nomor rekening/telepon) di
+     * payload, kecuali nominal sesudah "Rp" yang dibutuhkan server.
+     * Hanya payload yang disamarkan; antrean lokal tetap apa adanya.
+     */
+    static String maskLongNumbers(String text) {
+        if (text == null) return "";
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(\\d[\\d ]{7,}\\d)").matcher(text);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String before = text.substring(Math.max(0, m.start() - 3),
+                m.start());
+            if (before.endsWith("Rp") || before.endsWith("Rp ")) {
+                continue; // nominal pembayaran: jangan disamarkan
+            }
+            String digits = m.group(1).replaceAll("[^\\d]", "");
+            String masked = digits.length() > 4
+                ? "****" + digits.substring(digits.length() - 4) : "****";
+            m.appendReplacement(sb,
+                java.util.regex.Matcher.quoteReplacement(masked));
+        }
+        m.appendTail(sb);
+        return sb.toString();
     }
 
     /** HMAC-SHA256 sebagai hex huruf kecil. */

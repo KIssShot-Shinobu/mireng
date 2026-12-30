@@ -1,12 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="id.mireng.app"
-    android:versionCode="4" android:versionName="1.2.0">
+    android:versionCode="5" android:versionName="1.3.0-beta">
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="25" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Peringatan lokal layar kesehatan (listener mati / antrean menumpuk). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Deteksi aplikasi pembayaran terpasang untuk picker, tanpa
+         QUERY_ALL_PACKAGES: hanya package preset yang dideklarasikan. -->
+    <queries>
+        <package android:name="com.gojek.gopaymerchant" />
+        <package android:name="id.dana" />
+        <package android:name="id.co.bri.brimo" />
+        <package android:name="id.bmri.livin" />
+        <package android:name="id.co.bankbkemobile.digitalbank" />
+        <package android:name="id.bni.wondr" />
+        <package android:name="com.gojek.gopay" />
+        <package android:name="ovo.id" />
+        <package android:name="com.shopeepay.merchant.id" />
+        <package android:name="com.bca.msb" />
+        <package android:name="com.bca.mybca.omni.android" />
+        <package android:name="id.co.bri.merchant" />
+        <package android:name="id.co.bni.merchant" />
+        <package android:name="id.bmri.livinmerchant" />
+        <package android:name="com.jago.digitalBanking" />
+        <package android:name="com.grab.merchant" />
+        <package android:name="id.dana.kasir" />
+        <package android:name="com.shopeepay.id" />
+        <package android:name="com.bca" />
+        <package android:name="co.id.bankbsi.superapp" />
+        <package android:name="com.telkom.mwallet" />
+    </queries>
     <application android:label="Mireng" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:theme="@android:style/Theme.Material.Light" android:allowBackup="false" android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>

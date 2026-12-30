@@ -2,7 +2,9 @@
 //
 //   WEBHOOK_SECRET=secret-acak-panjang node examples/server.mjs
 //
-// Mireng mengirim POST JSON: { id, event_id, attempt, ts, title, text }
+// Mireng mengirim POST JSON: { id, event_id, attempt, ts, title, text,
+// app?, amount? } — app = id preset aplikasi pembayaran (mis.
+// "gopay_merchant", "dana", "manual"), amount = nominal terparse di HP.
 // Secret TIDAK ada di body (sejak 0.2.0); keaslian hanya header HMAC.
 // Contoh text: "Rp 1.037 di Toko Contoh."
 // "id" adalah UUID per notifikasi dan "ts" waktu notifikasi masuk
@@ -124,14 +126,18 @@ createServer((req, res) => {
 
     // Nominal ribuan boleh berpisah titik (Rp1.037) atau koma (Rp1,037).
     const m = text.match(/Rp\s*(\d{1,3}(?:[.,]\d{3})+|\d+)/);
-    const nominal = m ? Number(m[1].replaceAll(".", "").replaceAll(",", "")) : null;
+    const dariTeks = m ? Number(m[1].replaceAll(".", "").replaceAll(",", "")) : null;
+    // amount dari Mireng (preset) didahulukan; teks tetap cadangan.
+    // Nominal bisa bersih setelah MDR: beri toleransi saat mencocokkan.
+    const nominal = Number.isFinite(body.amount) && body.amount > 0
+      ? body.amount : dariTeks;
     if (nominal === null) {
       // Tetap balas 200 di bawah (Mireng tidak akan retry), tapi jangan
       // diam: pembayaran ini tidak akan cocok dengan order mana pun.
       console.warn("PERINGATAN: nominal tidak terbaca dari teks notifikasi!",
         { title: body.title, text: body.text });
     }
-    console.log("Pembayaran masuk:", { title: body.title, text: body.text, nominal, attempt });
+    console.log("Pembayaran masuk:", { app: body.app ?? null, title: body.title, text: body.text, nominal, attempt });
 
     // TODO: cocokkan `nominal` dengan order pending di database-mu,
     // tandai lunas secara idempoten di sini. Di production, simpan

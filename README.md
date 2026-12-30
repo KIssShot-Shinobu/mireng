@@ -48,6 +48,20 @@ Mireng hanya mengantar notifikasinya; pencocokan order adalah tugas servermu
 - **Bisa diganti target** — package dan kata kunci bisa diubah di layar
   utama, jadi aplikasi merchant lain pun bisa, selama format notifikasinya
   memuat nominal.
+- **Picker multi-aplikasi (1.3.0-beta)** — tab **Aplikasi** berisi preset
+  aplikasi pembayaran Indonesia (merchant QRIS, e-wallet, bank) dengan
+  toggle per aplikasi: kamu memilih sendiri mana yang didengarkan,
+  sisanya tidak dibaca. Bawaan hanya GoPay Merchant aktif, sama seperti
+  versi sebelumnya. Status preset jujur: **Terverifikasi** berarti
+  contoh notifikasi nyata teramati dan nominal terbaca (GoPay Merchant,
+  DANA, BRImo, Livin', SeaBank, wondr — dengan peringatan ambang
+  minimum — GoPay, OVO); **Beta** berarti formatnya belum diuji di HP
+  nyata (antara lain Shopee Partner, Merchant BCA, myBCA, BRImerchant,
+  BNI Merchant, Livin' Merchant, Jago, GrabMerchant, DANA Kasir,
+  ShopeePay, BCA mobile, BYOND, LinkAja). Mireng bukan payment gateway
+  resmi dan tidak terintegrasi resmi dengan bank/e-wallet mana pun.
+  Payload webhook menambah field `app` dan `amount` tanpa menghapus
+  field lama.
 - **Antrean persisten** — notifikasi yang cocok disimpan dulu di HP
   (maks 100, urutan FIFO) dan baru dihapus setelah server membalas
   2xx (atau menolak isi payloadnya: 400/413/422). Server mati, HP

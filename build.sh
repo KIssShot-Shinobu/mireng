@@ -52,7 +52,7 @@ echo "==> aapt2 compile res"
 echo "==> aapt2 link"
 "$BT/aapt2" link -I "$ANDROID_JAR" --manifest AndroidManifest.xml build/res.zip \
   --min-sdk-version 21 --target-sdk-version 25 \
-  --version-code 4 --version-name 1.2.0 \
+  --version-code 5 --version-name 1.3.0-beta \
   -o build/unsigned.apk
 
 echo "==> masukkan classes.dex"
